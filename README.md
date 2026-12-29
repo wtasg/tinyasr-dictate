@@ -19,8 +19,9 @@ Local, offline dictation app for Ubuntu (Wayland & X11) powered by [TelegramMess
 ```bash
 git clone https://github.com/<your-username>/tinyasr-dictate.git
 cd tinyasr-dictate
-./setup.sh
-./run.sh
+./setup.sh            # --dry-run (default): preview setup steps
+./setup.sh --execute  # download models, clone runtime, build libtinyasr.so
+./run.sh --execute    # launch the dictation app
 ```
 
 `setup.sh` downloads the quantized `en-ru-uk` pack plus VAD/paragraph/LID models from Hugging Face into `models/`, shallow-clones `dkaraush/tinyasr` (without its bundled models) into `vendor/tinyasr`, and builds `libtinyasr.so`.
@@ -28,20 +29,22 @@ cd tinyasr-dictate
 To choose a different language pack during setup:
 
 ```bash
-MODEL=fr-de ./setup.sh
+MODEL=fr-de ./setup.sh --execute
 ```
 
 ## Usage
 
+Both `setup.sh` and `run.sh` default to `--dry-run`. Pass `--execute` to run them:
+
 ```bash
 # GUI app (F9 or button to record/stop, auto-copies to clipboard)
-./run.sh
+./run.sh --execute
 
 # Headless terminal dictation (press Enter to stop and copy)
-./run.sh --cli
+./run.sh --execute --cli
 
 # Transcribe any audio file via ffmpeg
-./run.sh --file recording.mp3 --lang en
+./run.sh --execute --file recording.mp3 --lang en
 ```
 
 ### CLI Options
