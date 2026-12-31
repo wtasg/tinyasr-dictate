@@ -325,38 +325,43 @@ fn main() -> Result<()> {
             daemon::run_daemon(cfg, profile_name, socket.as_deref())
         }
         Some(Commands::Toggle { socket }) => {
-            let sock = ipc::default_socket_path(socket.as_deref().or(cfg.daemon.socket_path.as_deref()));
-            let resp = ipc::send_command(&sock, ipc::IpcCommand::Toggle)?;
-            print_ipc_response(&resp, false)
+            run_ipc_cmd(&cfg, socket.as_deref(), ipc::IpcCommand::Toggle, false)
         }
         Some(Commands::Start { socket }) => {
-            let sock = ipc::default_socket_path(socket.as_deref().or(cfg.daemon.socket_path.as_deref()));
-            let resp = ipc::send_command(&sock, ipc::IpcCommand::Start)?;
-            print_ipc_response(&resp, false)
+            run_ipc_cmd(&cfg, socket.as_deref(), ipc::IpcCommand::Start, false)
         }
         Some(Commands::Stop { socket }) => {
-            let sock = ipc::default_socket_path(socket.as_deref().or(cfg.daemon.socket_path.as_deref()));
-            let resp = ipc::send_command(&sock, ipc::IpcCommand::Stop)?;
-            print_ipc_response(&resp, false)
+            run_ipc_cmd(&cfg, socket.as_deref(), ipc::IpcCommand::Stop, false)
         }
         Some(Commands::Status { socket, json }) => {
-            let sock = ipc::default_socket_path(socket.as_deref().or(cfg.daemon.socket_path.as_deref()));
-            let resp = ipc::send_command(&sock, ipc::IpcCommand::Status)?;
-            print_ipc_response(&resp, json)
+            run_ipc_cmd(&cfg, socket.as_deref(), ipc::IpcCommand::Status, json)
         }
-        Some(Commands::SwitchProfile { name, socket }) => {
-            let sock = ipc::default_socket_path(socket.as_deref().or(cfg.daemon.socket_path.as_deref()));
-            let resp = ipc::send_command(&sock, ipc::IpcCommand::SwitchProfile { name })?;
-            print_ipc_response(&resp, false)
-        }
-        Some(Commands::SetLang { lang, socket }) => {
-            let sock = ipc::default_socket_path(socket.as_deref().or(cfg.daemon.socket_path.as_deref()));
-            let resp = ipc::send_command(&sock, ipc::IpcCommand::SetLang { lang })?;
-            print_ipc_response(&resp, false)
-        }
+        Some(Commands::SwitchProfile { name, socket }) => run_ipc_cmd(
+            &cfg,
+            socket.as_deref(),
+            ipc::IpcCommand::SwitchProfile { name },
+            false,
+        ),
+        Some(Commands::SetLang { lang, socket }) => run_ipc_cmd(
+            &cfg,
+            socket.as_deref(),
+            ipc::IpcCommand::SetLang { lang },
+            false,
+        ),
         Some(Commands::Models) => run_models(&cfg, cli.profile.as_deref()),
         Some(Commands::Doctor) => run_doctor(&cfg, &cfg_path),
     }
+}
+
+fn run_ipc_cmd(
+    cfg: &Config,
+    socket_override: Option<&std::path::Path>,
+    cmd: ipc::IpcCommand,
+    json: bool,
+) -> Result<()> {
+    let sock = ipc::default_socket_path(socket_override.or(cfg.daemon.socket_path.as_deref()));
+    let resp = ipc::send_command(&sock, cmd)?;
+    print_ipc_response(&resp, json)
 }
 
 fn print_ipc_response(resp: &ipc::IpcResponse, json: bool) -> Result<()> {
@@ -654,10 +659,11 @@ fn run_doctor(cfg: &Config, cfg_path: &std::path::Path) -> Result<()> {
     };
     println!("  {:<20} {}", "injector: selected", injector_status);
     println!(
-        "  {:<20} ydotool={} (uinput={}), wtype={}, xdotool={}",
+        "  {:<20} ydotool={} (uinput={}, ydotoold={}), wtype={}, xdotool={}",
         "injector: tools",
         if probe.has_ydotool { "ok" } else { "no" },
         if probe.uinput_writable { "rw" } else { "ro/missing" },
+        if probe.ydotoold_reachable { "ok" } else { "no" },
         if probe.wtype_usable() { "ok" } else if probe.has_wtype { "unusable" } else { "no" },
         if probe.xdotool_usable() { "ok" } else if probe.has_xdotool { "unusable" } else { "no" },
     );
