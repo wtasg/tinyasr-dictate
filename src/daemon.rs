@@ -1,4 +1,4 @@
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -10,12 +10,28 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 
 use crate::audio;
-use crate::backend::local::LocalEngine;
+use crate::backend::TranscriptUpdate;
+use crate::backend::local::{LocalEngine, LocalSession};
 use crate::backend::remote;
 use crate::config::{Config, ProfileConfig, ProfileKind};
 use crate::injector::{self, TextInjector};
 use crate::ipc::{self, DaemonState, IpcCommand, IpcResponse, StatusSnapshot};
 use crate::text::format_inline;
+
+#[derive(Debug, Clone, Copy)]
+enum AudioCue {
+    Start,
+    Stop,
+}
+
+impl AudioCue {
+    fn sound_name(self) -> &'static str {
+        match self {
+            Self::Start => "audio-volume-change",
+            Self::Stop => "message",
+        }
+    }
+}
 
 struct ActiveMic {
     stop: Arc<AtomicBool>,
@@ -51,6 +67,12 @@ impl ActiveMic {
     }
 }
 
+impl Drop for ActiveMic {
+    fn drop(&mut self) {
+        self.stop_and_kill();
+    }
+}
+
 struct SharedState {
     config: Config,
     profile_name: String,
@@ -72,26 +94,24 @@ impl SharedState {
     }
 
     fn transition(&mut self, next: DaemonState) {
-        if self.status.state.can_transition_to(next) {
-            self.status.state = next;
-        } else {
-            self.status.state = next;
+        if !self.status.state.can_transition_to(next) {
+            eprintln!(
+                "warning: unexpected daemon state transition {:?} -> {:?}",
+                self.status.state, next
+            );
+            return;
         }
+        self.status.state = next;
     }
 }
 
-fn play_cue(enabled: bool, kind: &str) {
+fn play_cue(enabled: bool, cue: AudioCue) {
     if !enabled {
         return;
     }
-    let sound = match kind {
-        "start" => "audio-volume-change",
-        "stop" => "message",
-        _ => return,
-    };
     if audio::which("canberra-gtk-play") {
         let _ = Command::new("canberra-gtk-play")
-            .args(["-i", sound])
+            .args(["-i", cue.sound_name()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
@@ -99,9 +119,8 @@ fn play_cue(enabled: bool, kind: &str) {
 }
 
 pub fn run_daemon(cfg: Config, profile_name: String, socket_override: Option<&Path>) -> Result<()> {
-    let socket_path = ipc::default_socket_path(
-        socket_override.or(cfg.daemon.socket_path.as_deref()),
-    );
+    let socket_path =
+        ipc::default_socket_path(socket_override.or(cfg.daemon.socket_path.as_deref()));
     let listener = ipc::bind_socket(&socket_path)?;
     let injector_box: Arc<Box<dyn TextInjector>> =
         Arc::from(injector::build_injector(&cfg.injection, &cfg.clipboard.backend));
@@ -164,7 +183,7 @@ pub fn run_daemon(cfg: Config, profile_name: String, socket_override: Option<&Pa
     {
         mic.stop_and_kill();
     }
-    let _ = std::fs::remove_file(&socket_path);
+    ipc::cleanup_socket(&socket_path);
     eprintln!("🔇 Daemon stopped cleanly.");
     Ok(())
 }
@@ -273,7 +292,7 @@ fn stop_dictation(shared: &Arc<Mutex<SharedState>>) -> IpcResponse {
     drop(guard);
 
     mic.stop_and_kill();
-    play_cue(cue, "stop");
+    play_cue(cue, AudioCue::Stop);
 
     let guard = shared.lock().unwrap();
     IpcResponse::ok_msg("stopping dictation", Some(guard.status.clone()))
@@ -310,14 +329,20 @@ fn start_dictation(
     let injector_worker = Arc::clone(injector);
     thread::spawn(move || {
         let res = match profile.kind {
-            ProfileKind::Local => {
-                run_local_worker(&shared_worker, &cfg, &profile, cached_engine, &mic, &injector_worker)
-            }
+            ProfileKind::Local => run_local_worker(
+                &shared_worker,
+                &cfg,
+                &profile,
+                cached_engine,
+                &mic,
+                &injector_worker,
+            ),
             ProfileKind::OpenaiCompat => {
                 run_remote_worker(&shared_worker, &cfg, &profile, &mic, &injector_worker)
             }
         };
 
+        mic.stop_and_kill();
         let mut guard = shared_worker.lock().unwrap();
         guard.active_mic = None;
         guard.status.elapsed_secs = 0.0;
@@ -335,6 +360,95 @@ fn start_dictation(
 
     let guard = shared.lock().unwrap();
     IpcResponse::ok_msg("starting dictation", Some(guard.status.clone()))
+}
+
+fn stream_mic(
+    shared: &Arc<Mutex<SharedState>>,
+    cfg: &Config,
+    mic: &Arc<ActiveMic>,
+    mut on_samples: impl FnMut(&[f32], f32) -> Result<()>,
+) -> Result<()> {
+    let (mut child, _backend) = audio::start_mic(&cfg.audio.backend, cfg.audio.sample_rate)?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("failed to open mic stdout pipe")?;
+    mic.set_child(child);
+
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.transition(DaemonState::Listening);
+    }
+    play_cue(cfg.daemon.audio_cues, AudioCue::Start);
+
+    let start = Instant::now();
+    let chunk_samples = (cfg.audio.sample_rate as usize * cfg.audio.chunk_ms as usize) / 1000;
+    let chunk_bytes = chunk_samples.max(160) * 4;
+    let mut buf = vec![0u8; chunk_bytes];
+    let mut remainder: Vec<u8> = Vec::new();
+
+    while !mic.is_stopped() {
+        let n = stdout.read(&mut buf)?;
+        if n == 0 {
+            if !mic.is_stopped() {
+                anyhow::bail!("microphone capture ended unexpectedly");
+            }
+            break;
+        }
+        remainder.extend_from_slice(&buf[..n]);
+        let aligned = (remainder.len() / 4) * 4;
+        if aligned == 0 {
+            continue;
+        }
+        let samples = audio::bytes_to_f32le(&remainder[..aligned]);
+        remainder.drain(..aligned);
+        on_samples(&samples, start.elapsed().as_secs_f32())?;
+    }
+
+    mic.stop_and_kill();
+    Ok(())
+}
+
+fn open_detected_session<'m>(
+    engine: &'m LocalEngine,
+    shared: &Arc<Mutex<SharedState>>,
+    cfg: &Config,
+    profile: &ProfileConfig,
+    onset_buf: &[f32],
+) -> Result<LocalSession<'m>> {
+    let (detected, _prob) =
+        engine.detect_language_with_confidence(onset_buf, cfg.lid.min_confidence);
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.status.detected_lang = Some(detected.clone());
+    }
+    let mut session = engine.new_session(&detected, profile.beam, profile.low_cpu)?;
+    session.set_context_phrases(&cfg.hotwords.phrases, cfg.hotwords.score);
+    Ok(session)
+}
+
+fn apply_transcript_update(
+    shared: &Arc<Mutex<SharedState>>,
+    cfg: &Config,
+    injector: &Arc<Box<dyn TextInjector>>,
+    update: TranscriptUpdate,
+    injected_text: &mut String,
+    elapsed: f32,
+) -> Result<()> {
+    if !injector.is_clipboard_only() {
+        let delta = injector::commit_delta(&update.committed, injected_text);
+        if !delta.is_empty() {
+            let chunk = injector::format_commit_chunk(delta, cfg.injection.trailing_space);
+            if !chunk.is_empty() {
+                injector.inject(&chunk)?;
+            }
+            injected_text.push_str(delta);
+        }
+    }
+    let mut guard = shared.lock().unwrap();
+    guard.status.elapsed_secs = elapsed;
+    guard.status.partial = format_inline(&update.committed, &update.partial);
+    Ok(())
 }
 
 fn run_local_worker(
@@ -355,19 +469,10 @@ fn run_local_worker(
         }
     };
 
-    let (mut child, _backend) = audio::start_mic(&cfg.audio.backend, cfg.audio.sample_rate)?;
-    let mut stdout = child.stdout.take().context("failed to open mic stdout pipe")?;
-    mic.set_child(child);
-
-    {
-        let mut guard = shared.lock().unwrap();
-        guard.transition(DaemonState::Listening);
-    }
-    play_cue(cfg.daemon.audio_cues, "start");
-
     let auto_lang = profile.lang == "auto" && engine.lid_loaded;
     let onset_samples = (cfg.audio.sample_rate as usize * cfg.lid.onset_ms as usize) / 1000;
     let mut onset_buf: Vec<f32> = Vec::new();
+    let mut injected_text = String::new();
     let mut session = if auto_lang {
         None
     } else {
@@ -376,78 +481,35 @@ fn run_local_worker(
         Some(s)
     };
 
-    let start = Instant::now();
-    let chunk_samples = (cfg.audio.sample_rate as usize * cfg.audio.chunk_ms as usize) / 1000;
-    let chunk_bytes = chunk_samples.max(160) * 4;
-    let mut buf = vec![0u8; chunk_bytes];
-    let mut remainder: Vec<u8> = Vec::new();
-    let mut injected_len = 0usize;
-
-    while !mic.is_stopped() {
-        let n = std::io::Read::read(&mut stdout, &mut buf)?;
-        if n == 0 {
-            if !mic.is_stopped() {
-                anyhow::bail!("microphone capture ended unexpectedly");
-            }
-            break;
-        }
-        remainder.extend_from_slice(&buf[..n]);
-        let aligned = (remainder.len() / 4) * 4;
-        if aligned == 0 {
-            continue;
-        }
-        let samples = audio::bytes_to_f32le(&remainder[..aligned]);
-        remainder.drain(..aligned);
-
+    stream_mic(shared, cfg, mic, |samples, elapsed| {
         if session.is_none() {
-            onset_buf.extend_from_slice(&samples);
+            onset_buf.extend_from_slice(samples);
             if onset_buf.len() >= onset_samples {
-                let (detected, _prob) =
-                    engine.detect_language_with_confidence(&onset_buf, cfg.lid.min_confidence);
-                {
-                    let mut guard = shared.lock().unwrap();
-                    guard.status.detected_lang = Some(detected.clone());
-                }
-                let mut s = engine.new_session(&detected, profile.beam, profile.low_cpu)?;
-                s.set_context_phrases(&cfg.hotwords.phrases, cfg.hotwords.score);
+                let mut s = open_detected_session(&engine, shared, cfg, profile, &onset_buf)?;
                 if let Some(update) = s.push(&onset_buf) {
-                    if !injector.is_clipboard_only() && update.committed.len() > injected_len {
-                        let delta = &update.committed[injected_len..];
-                        let chunk =
-                            injector::format_commit_chunk(delta, cfg.injection.trailing_space);
-                        if !chunk.is_empty() {
-                            injector.inject(&chunk)?;
-                        }
-                        injected_len = update.committed.len();
-                    }
-                    let mut guard = shared.lock().unwrap();
-                    guard.status.elapsed_secs = start.elapsed().as_secs_f32();
-                    guard.status.partial = format_inline(&update.committed, &update.partial);
+                    apply_transcript_update(
+                        shared,
+                        cfg,
+                        injector,
+                        update,
+                        &mut injected_text,
+                        elapsed,
+                    )?;
                 }
                 onset_buf.clear();
                 session = Some(s);
             }
-            continue;
+            return Ok(());
         }
 
         if let Some(s) = session.as_mut()
-            && let Some(update) = s.push(&samples)
+            && let Some(update) = s.push(samples)
         {
-            if !injector.is_clipboard_only() && update.committed.len() > injected_len {
-                let delta = &update.committed[injected_len..];
-                let chunk = injector::format_commit_chunk(delta, cfg.injection.trailing_space);
-                if !chunk.is_empty() {
-                    injector.inject(&chunk)?;
-                }
-                injected_len = update.committed.len();
-            }
-            let mut guard = shared.lock().unwrap();
-            guard.status.elapsed_secs = start.elapsed().as_secs_f32();
-            guard.status.partial = format_inline(&update.committed, &update.partial);
+            apply_transcript_update(shared, cfg, injector, update, &mut injected_text, elapsed)?;
         }
-    }
+        Ok(())
+    })?;
 
-    mic.stop_and_kill();
     {
         let mut guard = shared.lock().unwrap();
         guard.transition(DaemonState::Finalizing);
@@ -456,32 +518,30 @@ fn run_local_worker(
     let final_text = if let Some(mut s) = session {
         s.finish()
     } else if !onset_buf.is_empty() {
-        let (detected, _) =
-            engine.detect_language_with_confidence(&onset_buf, cfg.lid.min_confidence);
-        let mut guard = shared.lock().unwrap();
-        guard.status.detected_lang = Some(detected.clone());
-        drop(guard);
-        let mut s = engine.new_session(&detected, profile.beam, profile.low_cpu)?;
-        s.set_context_phrases(&cfg.hotwords.phrases, cfg.hotwords.score);
+        let mut s = open_detected_session(&engine, shared, cfg, profile, &onset_buf)?;
         s.push(&onset_buf);
         s.finish()
     } else {
         String::new()
     };
+
     if injector.is_clipboard_only() {
         if !final_text.is_empty() {
             let _ = injector.inject(&final_text);
         }
-    } else if final_text.len() > injected_len {
-        let delta = &final_text[injected_len..];
-        let chunk = injector::format_commit_chunk(delta, cfg.injection.trailing_space);
-        if !chunk.is_empty() {
-            let _ = injector.inject(&chunk);
+    } else {
+        let delta = injector::commit_delta(&final_text, &injected_text);
+        if !delta.is_empty() {
+            let chunk = injector::format_commit_chunk(delta, cfg.injection.trailing_space);
+            if !chunk.is_empty() {
+                injector.inject(&chunk)?;
+            }
+        } else if final_text != injected_text
+            && let Some(logged) =
+                injector::handle_replace_for_injection(&cfg.injection.replace_policy, &final_text)
+        {
+            eprintln!("[tinypar replace ignored for injection: {logged}]");
         }
-    } else if let Some(logged) =
-        injector::handle_replace_for_injection(&cfg.injection.replace_policy, &final_text)
-    {
-        eprintln!("[tinypar replace ignored for injection: {logged}]");
     }
 
     let mut guard = shared.lock().unwrap();
@@ -496,45 +556,14 @@ fn run_remote_worker(
     mic: &Arc<ActiveMic>,
     injector: &Arc<Box<dyn TextInjector>>,
 ) -> Result<()> {
-    let (mut child, _backend) = audio::start_mic(&cfg.audio.backend, cfg.audio.sample_rate)?;
-    let mut stdout = child.stdout.take().context("failed to open mic stdout pipe")?;
-    mic.set_child(child);
-
-    {
-        let mut guard = shared.lock().unwrap();
-        guard.transition(DaemonState::Listening);
-    }
-    play_cue(cfg.daemon.audio_cues, "start");
-
-    let start = Instant::now();
-    let chunk_samples = (cfg.audio.sample_rate as usize * cfg.audio.chunk_ms as usize) / 1000;
-    let chunk_bytes = chunk_samples.max(160) * 4;
-    let mut buf = vec![0u8; chunk_bytes];
-    let mut remainder: Vec<u8> = Vec::new();
     let mut all_samples: Vec<f32> = Vec::new();
-
-    while !mic.is_stopped() {
-        let n = std::io::Read::read(&mut stdout, &mut buf)?;
-        if n == 0 {
-            if !mic.is_stopped() {
-                anyhow::bail!("microphone capture ended unexpectedly");
-            }
-            break;
-        }
-        remainder.extend_from_slice(&buf[..n]);
-        let aligned = (remainder.len() / 4) * 4;
-        if aligned == 0 {
-            continue;
-        }
-        let samples = audio::bytes_to_f32le(&remainder[..aligned]);
-        remainder.drain(..aligned);
-        all_samples.extend_from_slice(&samples);
-
+    stream_mic(shared, cfg, mic, |samples, elapsed| {
+        all_samples.extend_from_slice(samples);
         let mut guard = shared.lock().unwrap();
-        guard.status.elapsed_secs = start.elapsed().as_secs_f32();
-    }
+        guard.status.elapsed_secs = elapsed;
+        Ok(())
+    })?;
 
-    mic.stop_and_kill();
     if all_samples.is_empty() {
         return Ok(());
     }
