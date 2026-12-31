@@ -46,7 +46,26 @@ All scripts in [`scripts/`](scripts/) default to `--dry-run`; pass `--execute` t
 ./scripts/run.sh --execute               # launch tinyasr-dictate (-- <args>)
 ./scripts/stop.sh --execute              # stop running tinyasr-dictate (--force for SIGKILL)
 ./scripts/test.sh --execute --clippy     # run cargo test (and optional clippy)
+./scripts/install-service.sh --execute   # install & enable systemd --user daemon
+./scripts/gnome-hotkey.sh --execute      # bind <Super><Alt>d -> tinyasr-dictate toggle
 ```
+
+## OS-Wide Live Dictation (Daemon)
+
+Keep local models warm in memory and toggle dictation from any app via a global shortcut:
+
+```bash
+tinyasr-dictate daemon         # start background daemon (Unix socket under $XDG_RUNTIME_DIR)
+tinyasr-dictate toggle         # start/stop dictation
+tinyasr-dictate status --json  # status snapshot for Waybar/GNOME/scripts
+tinyasr-dictate switch-profile groq
+tinyasr-dictate set-lang ru    # applies to next session (runtime-only)
+```
+
+- **GNOME:** run `./scripts/gnome-hotkey.sh --execute` (idempotent, backs up previous keybindings).
+- **KDE:** System Settings → Shortcuts → Custom Command → `~/.cargo/bin/tinyasr-dictate toggle`.
+- **Sway:** `bindsym $mod+Alt+d exec ~/.cargo/bin/tinyasr-dictate toggle`
+- **Hyprland:** `bind = SUPER ALT, D, exec, ~/.cargo/bin/tinyasr-dictate toggle`
 
 ## Setup & First Run
 
