@@ -10,6 +10,19 @@ Fast, single-binary Rust dictation tool supporting **local on-device** [Telegram
 
 The original Python prototype and scripts are archived in [`prototype/`](prototype/).
 
+## What Models Are Used?
+
+TinyASR is **strictly an ASR (speech-to-text) model — not an LLM**. It does not chat, summarize, or reason; it only turns speech into punctuated text on CPU.
+
+The default local bundle (`en-ru-uk` pack) contains four small specialized models:
+
+- **`en-ru-uk.tzf` (~36.5 MiB)** — INT4-quantized **Zipformer2** transducer for speech recognition (with an end-of-turn head to detect when you finish speaking).
+- **`silero_vad.onnx` (~2.1 MiB)** — **Silero VAD** for detecting speech vs. silence.
+- **`tinypar.tpar` (~0.8 MiB)** — lightweight paragraph and line-break formatting model.
+- **`tinylid.bin` (~4.2 MiB)** — spoken language identification (used with `--lang auto`).
+
+If you want a larger model (such as Whisper), switch profiles with `-p lan`, `-p openai`, or `-p groq`.
+
 ## Quick Install
 
 ```bash
@@ -33,7 +46,28 @@ All scripts in [`scripts/`](scripts/) default to `--dry-run`; pass `--execute` t
 ./scripts/run.sh --execute               # launch tinyasr-dictate (-- <args>)
 ./scripts/stop.sh --execute              # stop running tinyasr-dictate (--force for SIGKILL)
 ./scripts/test.sh --execute --clippy     # run cargo test (and optional clippy)
+./scripts/install-service.sh --execute   # install & enable systemd --user daemon
+./scripts/gnome-hotkey.sh --execute      # bind <Super><Alt>d -> tinyasr-dictate toggle
 ```
+
+## OS-Wide Live Dictation (Daemon)
+
+Keep local models warm in memory and toggle dictation from any app via a global shortcut:
+
+```bash
+tinyasr-dictate daemon         # start background daemon (Unix socket under $XDG_RUNTIME_DIR)
+tinyasr-dictate toggle         # start/stop dictation
+tinyasr-dictate status --json  # status snapshot for Waybar/GNOME/scripts
+tinyasr-dictate switch-profile groq
+tinyasr-dictate set-lang ru    # applies to next session (runtime-only)
+```
+
+- **GNOME:** run `./scripts/gnome-hotkey.sh --execute` (idempotent, preserves first backup, supports `--restore`).
+- **KDE:** System Settings → Shortcuts → Custom Command → `~/.cargo/bin/tinyasr-dictate toggle`.
+- **Sway:** `bindsym $mod+Alt+d exec ~/.cargo/bin/tinyasr-dictate toggle`
+- **Hyprland:** `bind = SUPER ALT, D, exec, ~/.cargo/bin/tinyasr-dictate toggle`
+
+> **Note on `tinypar` `Replace` in `commit` mode:** In live daemon mode, words are typed append-only as each sentence commits. When `tinypar` emits a final `Replace(formatted)` event on finish, it is never re-typed over already-injected text (`replace_policy = "ignore"` by default, or `"log_only"` to print the reformatted text to stderr).
 
 ## Setup & First Run
 

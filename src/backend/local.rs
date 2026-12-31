@@ -164,16 +164,25 @@ impl LocalEngine {
     }
 
     /// Detect the spoken language among this model's supported languages using `tinylid`.
-    /// Falls back to the first model language if `tinylid` is unavailable or unsure.
-    pub fn detect_language(&self, samples: &[f32]) -> String {
+    /// Returns `(lang, confidence)` when above `min_confidence`, otherwise falls back to the first model language.
+    pub fn detect_language_with_confidence(
+        &self,
+        samples: &[f32],
+        min_confidence: f32,
+    ) -> (String, f32) {
         let langs = self.models.langs();
         if let Some(lid_model) = &self.lid
             && !samples.is_empty()
-            && let Some((detected, _prob)) = lid_model.detect(samples, &langs)
+            && let Some((detected, prob)) = lid_model.detect(samples, &langs)
+            && prob >= min_confidence
         {
-            return detected;
+            return (detected, prob);
         }
-        langs.first().copied().unwrap_or("en").to_string()
+        (langs.first().copied().unwrap_or("en").to_string(), 0.0)
+    }
+
+    pub fn detect_language(&self, samples: &[f32]) -> String {
+        self.detect_language_with_confidence(samples, 0.0).0
     }
 
     /// Transcribe 16 kHz mono f32 PCM samples using full-context decoding.
@@ -246,6 +255,14 @@ pub struct LocalSession<'m> {
 }
 
 impl<'m> LocalSession<'m> {
+    pub fn set_context_phrases(&mut self, phrases: &[String], score: f32) {
+        if phrases.is_empty() {
+            return;
+        }
+        let refs: Vec<&str> = phrases.iter().map(String::as_str).collect();
+        self.session.set_context_phrases(&refs, score);
+    }
+
     pub fn push(&mut self, samples: &[f32]) -> Option<TranscriptUpdate> {
         let events = self.session.push(samples);
         self.apply_events(events)

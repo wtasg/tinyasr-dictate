@@ -1,6 +1,9 @@
 mod audio;
 mod backend;
 mod config;
+mod daemon;
+mod injector;
+mod ipc;
 mod server;
 mod setup;
 mod text;
@@ -110,6 +113,55 @@ enum Commands {
     Config {
         #[command(subcommand)]
         action: ConfigAction,
+    },
+
+    /// Run the background dictation daemon (keeps models warm, listens on Unix socket)
+    Daemon {
+        /// Override Unix socket path
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+
+    /// Toggle dictation on/off via the running daemon
+    Toggle {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+
+    /// Start dictation via the running daemon (idempotent)
+    Start {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+
+    /// Stop dictation via the running daemon (idempotent)
+    Stop {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+
+    /// Query running daemon status
+    Status {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+
+        /// Emit JSON status snapshot (for Waybar/GNOME/scripts)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Switch the running daemon's active profile (runtime-only)
+    SwitchProfile {
+        name: String,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+
+    /// Set the running daemon's language for the next session (runtime-only)
+    SetLang {
+        lang: String,
+        #[arg(long)]
+        socket: Option<PathBuf>,
     },
 
     /// Inspect locally installed TinyASR models
@@ -267,9 +319,75 @@ fn main() -> Result<()> {
                 Ok(())
             }
         },
+        Some(Commands::Daemon { socket }) => {
+            let (name, _) = cfg.resolve_profile(cli.profile.as_deref())?;
+            let profile_name = name.to_string();
+            daemon::run_daemon(cfg, profile_name, socket.as_deref())
+        }
+        Some(Commands::Toggle { socket }) => {
+            run_ipc_cmd(&cfg, socket.as_deref(), ipc::IpcCommand::Toggle, false)
+        }
+        Some(Commands::Start { socket }) => {
+            run_ipc_cmd(&cfg, socket.as_deref(), ipc::IpcCommand::Start, false)
+        }
+        Some(Commands::Stop { socket }) => {
+            run_ipc_cmd(&cfg, socket.as_deref(), ipc::IpcCommand::Stop, false)
+        }
+        Some(Commands::Status { socket, json }) => {
+            run_ipc_cmd(&cfg, socket.as_deref(), ipc::IpcCommand::Status, json)
+        }
+        Some(Commands::SwitchProfile { name, socket }) => run_ipc_cmd(
+            &cfg,
+            socket.as_deref(),
+            ipc::IpcCommand::SwitchProfile { name },
+            false,
+        ),
+        Some(Commands::SetLang { lang, socket }) => run_ipc_cmd(
+            &cfg,
+            socket.as_deref(),
+            ipc::IpcCommand::SetLang { lang },
+            false,
+        ),
         Some(Commands::Models) => run_models(&cfg, cli.profile.as_deref()),
         Some(Commands::Doctor) => run_doctor(&cfg, &cfg_path),
     }
+}
+
+fn run_ipc_cmd(
+    cfg: &Config,
+    socket_override: Option<&std::path::Path>,
+    cmd: ipc::IpcCommand,
+    json: bool,
+) -> Result<()> {
+    let sock = ipc::default_socket_path(socket_override.or(cfg.daemon.socket_path.as_deref()));
+    let resp = ipc::send_command(&sock, cmd)?;
+    print_ipc_response(&resp, json)
+}
+
+fn print_ipc_response(resp: &ipc::IpcResponse, json: bool) -> Result<()> {
+    if json {
+        if let Some(status) = &resp.status {
+            println!("{}", serde_json::to_string(status)?);
+        } else {
+            println!("{}", serde_json::to_string(resp)?);
+        }
+    } else if !resp.ok {
+        let msg = resp.error.as_deref().unwrap_or("daemon returned error");
+        bail!("{msg}");
+    } else if let Some(msg) = &resp.message {
+        println!("{msg}");
+    } else if let Some(status) = &resp.status {
+        let icon = if status.state.is_active() { "🎙️" } else { "🔇" };
+        println!(
+            "{icon} {} (profile={}, lang={}, injector={}, elapsed={:.1}s)",
+            status.state.as_str(),
+            status.profile,
+            status.lang,
+            status.injector,
+            status.elapsed_secs
+        );
+    }
+    Ok(())
 }
 
 fn maybe_copy(text: &str, backend: &str) {
@@ -528,6 +646,43 @@ fn run_doctor(cfg: &Config, cfg_path: &std::path::Path) -> Result<()> {
         );
     }
 
+    let probe = injector::EnvironmentProbe::detect();
+    let selected = probe.select_backend(&cfg.injection);
+    let injector_status = if selected == injector::InjectorKind::ClipboardOnly {
+        if probe.has_clipboard {
+            "clipboard only (no auto-typing)".to_string()
+        } else {
+            "unavailable (no injector or clipboard tool)".to_string()
+        }
+    } else {
+        selected.as_str().to_string()
+    };
+    println!("  {:<20} {}", "injector: selected", injector_status);
+    println!(
+        "  {:<20} ydotool={} (uinput={}, ydotoold={}), wtype={}, xdotool={}",
+        "injector: tools",
+        if probe.has_ydotool { "ok" } else { "no" },
+        if probe.uinput_writable { "rw" } else { "ro/missing" },
+        if probe.ydotoold_reachable { "ok" } else { "no" },
+        if probe.wtype_usable() { "ok" } else if probe.has_wtype { "unusable" } else { "no" },
+        if probe.xdotool_usable() { "ok" } else if probe.has_xdotool { "unusable" } else { "no" },
+    );
+
+    let sock = ipc::default_socket_path(cfg.daemon.socket_path.as_deref());
+    let sock_dir_mode = sock
+        .parent()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            format!("{:o}", m.permissions().mode() & 0o777)
+        })
+        .unwrap_or_else(|| "not created".to_string());
+    println!(
+        "  {:<20} {} (dir mode={sock_dir_mode})",
+        "daemon socket",
+        sock.display()
+    );
+
     println!("\nProfiles:");
     for (name, p) in &cfg.profiles {
         let marker = if name == &cfg.active_profile { "*" } else { " " };
@@ -543,8 +698,13 @@ fn run_doctor(cfg: &Config, cfg_path: &std::path::Path) -> Result<()> {
             },
             ProfileKind::OpenaiCompat => {
                 let url = p.base_url.as_deref().unwrap_or("<unset>");
+                let warn = if p.is_non_loopback_http() {
+                    " [warning: unencrypted http://]"
+                } else {
+                    ""
+                };
                 println!(
-                    "  {marker} {name:<10} remote  {url} ({})",
+                    "  {marker} {name:<10} remote  {url} ({}){warn}",
                     p.auth_summary()
                 );
             }

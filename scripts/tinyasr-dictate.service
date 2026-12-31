@@ -1,0 +1,14 @@
+[Unit]
+Description=TinyASR Dictate background daemon
+After=pipewire.service pipewire-pulse.service
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/tinyasr-dictate daemon
+Restart=on-failure
+RestartSec=2
+KillMode=control-group
+Environment=RUST_BACKTRACE=0
+
+[Install]
+WantedBy=default.target
