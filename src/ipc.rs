@@ -181,12 +181,12 @@ pub fn default_socket_path(configured: Option<&Path>) -> PathBuf {
             .join("tinyasr-dictate")
             .join("daemon.sock");
     }
-    let uid = unsafe_getuid();
+    let uid = current_uid();
     PathBuf::from(format!("/tmp/tinyasr-dictate-{uid}"))
         .join("daemon.sock")
 }
 
-fn unsafe_getuid() -> String {
+fn current_uid() -> String {
     std::env::var("UID")
         .ok()
         .filter(|s| !s.is_empty())
@@ -237,7 +237,14 @@ pub fn bind_socket(socket_path: &Path) -> Result<UnixListener> {
     let mut perms = fs::metadata(socket_path)?.permissions();
     perms.set_mode(0o600);
     let _ = fs::set_permissions(socket_path, perms);
+    let pid_path = socket_path.with_extension("pid");
+    let _ = fs::write(&pid_path, format!("{}\n", std::process::id()));
     Ok(listener)
+}
+
+pub fn cleanup_socket(socket_path: &Path) {
+    let _ = fs::remove_file(socket_path);
+    let _ = fs::remove_file(socket_path.with_extension("pid"));
 }
 
 /// Parse one newline-delimited JSON IPC request, enforcing max line length and protocol version.
@@ -329,6 +336,10 @@ mod tests {
         assert_eq!(val["state"], "idle");
         assert_eq!(val["profile"], "local");
         assert_eq!(val["lang"], "en");
+        assert!(val["detected_lang"].is_null());
+        assert_eq!(val["elapsed_secs"], 0.0);
+        assert_eq!(val["partial"], "");
+        assert!(val["last_error"].is_null());
         assert_eq!(val["injector"], "clipboard_only");
         assert_eq!(val["queue_depth"], 0);
     }
