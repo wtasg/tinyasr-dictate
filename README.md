@@ -10,6 +10,19 @@ Fast, single-binary Rust dictation tool supporting **local on-device** [Telegram
 
 The original Python prototype and scripts are archived in [`prototype/`](prototype/).
 
+## What Models Are Used?
+
+TinyASR is **strictly an ASR (speech-to-text) model — not an LLM**. It does not chat, summarize, or reason; it only turns speech into punctuated text on CPU.
+
+The default local bundle (`en-ru-uk` pack) contains four small specialized models:
+
+- **`en-ru-uk.tzf` (~36.5 MiB)** — INT4-quantized **Zipformer2** transducer for speech recognition (with an end-of-turn head to detect when you finish speaking).
+- **`silero_vad.onnx` (~2.1 MiB)** — **Silero VAD** for detecting speech vs. silence.
+- **`tinypar.tpar` (~0.8 MiB)** — lightweight paragraph and line-break formatting model.
+- **`tinylid.bin` (~4.2 MiB)** — spoken language identification (used with `--lang auto`).
+
+If you want a larger model (such as Whisper), switch profiles with `-p lan`, `-p openai`, or `-p groq`.
+
 ## Quick Install
 
 ```bash
