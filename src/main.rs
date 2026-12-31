@@ -7,8 +7,9 @@ mod text;
 
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::{Context, Result, bail};
@@ -281,9 +282,19 @@ fn maybe_copy(text: &str, backend: &str) {
     }
 }
 
+fn kill_mic_child(slot: &Arc<Mutex<Option<Child>>>) {
+    if let Ok(mut guard) = slot.lock()
+        && let Some(mut child) = guard.take()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 fn stream_mic(
     cfg: &Config,
     stop: &Arc<AtomicBool>,
+    mic_child: &Arc<Mutex<Option<Child>>>,
     on_start: impl FnOnce(&str),
     mut on_samples: impl FnMut(&[f32]),
 ) -> Result<()> {
@@ -292,6 +303,10 @@ fn stream_mic(
         .stdout
         .take()
         .context("failed to open mic stdout pipe")?;
+
+    if let Ok(mut guard) = mic_child.lock() {
+        *guard = Some(child);
+    }
 
     on_start(backend.as_str());
 
@@ -315,8 +330,7 @@ fn stream_mic(
         on_samples(&samples);
     }
 
-    let _ = child.kill();
-    let _ = child.wait();
+    kill_mic_child(mic_child);
     Ok(())
 }
 
@@ -327,20 +341,25 @@ fn run_dictation(
     auto_copy: bool,
 ) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
+    let mic_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
     let stop_input = Arc::clone(&stop);
+    let child_input = Arc::clone(&mic_child);
     thread::spawn(move || {
         let stdin = io::stdin();
         let mut line = String::new();
         let _ = stdin.lock().read_line(&mut line);
         stop_input.store(true, Ordering::SeqCst);
+        kill_mic_child(&child_input);
     });
 
     let final_text = match profile.kind {
-        ProfileKind::Local => run_local_dictation(cfg, profile_name, profile, &stop)?,
-        ProfileKind::OpenaiCompat => run_remote_dictation(cfg, profile_name, profile, &stop)?,
+        ProfileKind::Local => run_local_dictation(cfg, profile_name, profile, &stop, &mic_child)?,
+        ProfileKind::OpenaiCompat => {
+            run_remote_dictation(cfg, profile_name, profile, &stop, &mic_child)?
+        }
     };
 
-    eprintln!("\n---");
+    eprintln!("\n🔇 Stopped\n---");
     println!("{final_text}");
     if auto_copy {
         maybe_copy(&final_text, &cfg.clipboard.backend);
@@ -353,6 +372,7 @@ fn run_local_dictation(
     profile_name: &str,
     profile: &ProfileConfig,
     stop: &Arc<AtomicBool>,
+    mic_child: &Arc<Mutex<Option<Child>>>,
 ) -> Result<String> {
     let engine = LocalEngine::load(profile)?;
     let mut session = engine.new_session(&profile.lang, profile.beam, profile.low_cpu)?;
@@ -361,19 +381,22 @@ fn run_local_dictation(
     stream_mic(
         cfg,
         stop,
+        mic_child,
         |backend_name| {
             eprintln!(
-                "TinyASR dictation [profile={profile_name}, local, mic={backend_name}, lang={}, beam={}, load={} ms].",
+                "🎙️ Listening [profile={profile_name}, local, mic={backend_name}, lang={}, beam={}, load={} ms].",
                 profile.lang, profile.beam, engine.load_ms
             );
             eprintln!("Speak into your microphone. Press Enter to stop.");
+            eprint!("\r🎙️ ");
+            let _ = io::stderr().flush();
         },
         |samples| {
             if let Some(update) = session.push(samples) {
                 let line = format_inline(&update.committed, &update.partial);
                 if line != last_line {
                     let pad = last_line.len().saturating_sub(line.len());
-                    eprint!("\r{line}{}", " ".repeat(pad));
+                    eprint!("\r🎙️ {line}{}", " ".repeat(pad));
                     let _ = io::stderr().flush();
                     last_line = line;
                 }
@@ -389,6 +412,7 @@ fn run_remote_dictation(
     profile_name: &str,
     profile: &ProfileConfig,
     stop: &Arc<AtomicBool>,
+    mic_child: &Arc<Mutex<Option<Child>>>,
 ) -> Result<String> {
     let url = profile.transcription_url()?;
     let mut all_samples: Vec<f32> = Vec::new();
@@ -397,9 +421,10 @@ fn run_remote_dictation(
     stream_mic(
         cfg,
         stop,
+        mic_child,
         |backend_name| {
             eprintln!(
-                "TinyASR dictation [profile={profile_name}, remote={url}, mic={backend_name}, lang={}].",
+                "🎙️ Listening [profile={profile_name}, remote={url}, mic={backend_name}, lang={}].",
                 profile.lang
             );
             eprintln!("Speak into your microphone. Press Enter to stop and transcribe.");
@@ -409,7 +434,7 @@ fn run_remote_dictation(
             let bars = ((level * 40.0).round() as usize).min(20);
             let secs = all_samples.len() as f32 / sample_rate;
             eprint!(
-                "\rRecording {:05.1}s |{}{}|",
+                "\r🎙️ Recording {:05.1}s |{}{}|",
                 secs,
                 "█".repeat(bars),
                 " ".repeat(20 - bars)
@@ -423,7 +448,7 @@ fn run_remote_dictation(
         return Ok(String::new());
     }
     eprint!(
-        "\rUploading {:.1}s of audio…          ",
+        "\r🔇 Uploading {:.1}s of audio…          ",
         all_samples.len() as f32 / sample_rate
     );
     let _ = io::stderr().flush();
