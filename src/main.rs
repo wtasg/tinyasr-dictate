@@ -2,11 +2,18 @@ mod audio;
 mod backend;
 mod config;
 mod daemon;
+mod history;
+#[cfg(feature = "hud")]
+mod hud;
 mod injector;
 mod ipc;
 mod server;
 mod setup;
 mod text;
+mod transform;
+#[cfg(feature = "tray")]
+mod tray;
+mod vad_stream;
 
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
@@ -164,11 +171,48 @@ enum Commands {
         socket: Option<PathBuf>,
     },
 
+    /// Manage opt-in local transcript history
+    History {
+        #[command(subcommand)]
+        action: HistoryAction,
+    },
+
+    /// Stream Waybar/tray JSON status events (build with --features tray)
+    #[cfg(feature = "tray")]
+    Tray {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long, default_value_t = 250)]
+        interval_ms: u64,
+    },
+
+    /// Display a live status/partial-transcript pill HUD (build with --features hud)
+    #[cfg(feature = "hud")]
+    Hud {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long, default_value_t = 200)]
+        interval_ms: u64,
+    },
+
     /// Inspect locally installed TinyASR models
     Models,
 
     /// Check system readiness (models, audio capture, clipboard, ffmpeg)
     Doctor,
+}
+
+#[derive(Subcommand)]
+enum HistoryAction {
+    /// List recorded history entries
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Copy a history entry by id to the clipboard
+    Copy { id: u64 },
+    /// Delete all recorded history entries
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -348,6 +392,52 @@ fn main() -> Result<()> {
             ipc::IpcCommand::SetLang { lang },
             false,
         ),
+        Some(Commands::History { action }) => {
+            let path = history::default_history_path(cfg.history.path.as_deref());
+            match action {
+                HistoryAction::List { limit } => {
+                    let entries = history::read_entries(&path)?;
+                    if entries.is_empty() {
+                        println!(
+                            "No history entries at {} (history.enabled={})",
+                            path.display(),
+                            cfg.history.enabled
+                        );
+                    } else {
+                        let start = entries.len().saturating_sub(limit);
+                        for e in &entries[start..] {
+                            println!(
+                                "#{:<4} [{}/{} {:.1}s] {}",
+                                e.id, e.profile, e.lang, e.duration_secs, e.text
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                HistoryAction::Copy { id } => {
+                    let entry = history::get_entry_by_id(&path, id)?
+                        .with_context(|| format!("history entry #{id} not found"))?;
+                    let msg = audio::copy_to_clipboard(&entry.text, &cfg.clipboard.backend)?;
+                    println!("{msg}");
+                    Ok(())
+                }
+                HistoryAction::Clear => {
+                    history::clear_history(&path)?;
+                    println!("Cleared history at {}", path.display());
+                    Ok(())
+                }
+            }
+        }
+        #[cfg(feature = "tray")]
+        Some(Commands::Tray { socket, interval_ms }) => {
+            let sock = ipc::default_socket_path(socket.as_deref().or(cfg.daemon.socket_path.as_deref()));
+            tray::run_tray_watcher(&sock, interval_ms)
+        }
+        #[cfg(feature = "hud")]
+        Some(Commands::Hud { socket, interval_ms }) => {
+            let sock = ipc::default_socket_path(socket.as_deref().or(cfg.daemon.socket_path.as_deref()));
+            hud::run_hud(&sock, interval_ms)
+        }
         Some(Commands::Models) => run_models(&cfg, cli.profile.as_deref()),
         Some(Commands::Doctor) => run_doctor(&cfg, &cfg_path),
     }
@@ -667,6 +757,29 @@ fn run_doctor(cfg: &Config, cfg_path: &std::path::Path) -> Result<()> {
         if probe.wtype_usable() { "ok" } else if probe.has_wtype { "unusable" } else { "no" },
         if probe.xdotool_usable() { "ok" } else if probe.has_xdotool { "unusable" } else { "no" },
     );
+
+    let vad_path = cfg.remote_streaming.resolved_vad_path();
+    println!(
+        "  {:<20} {}",
+        "remote VAD",
+        if vad_path.exists() {
+            format!("ok ({})", vad_path.display())
+        } else {
+            "missing (run `tinyasr-dictate setup` for VAD-chunked remote streaming)".to_string()
+        }
+    );
+    if cfg.hotkey.mode == config::HotkeyMode::Evdev {
+        let dev_input = std::path::Path::new("/dev/input").is_dir();
+        println!(
+            "  {:<20} {}",
+            "hotkey: evdev",
+            if dev_input {
+                "opt-in (/dev/input present; ensure user is in `input` group)"
+            } else {
+                "unavailable (/dev/input not found)"
+            }
+        );
+    }
 
     let sock = ipc::default_socket_path(cfg.daemon.socket_path.as_deref());
     let sock_dir_mode = sock

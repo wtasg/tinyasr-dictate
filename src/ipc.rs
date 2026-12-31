@@ -216,9 +216,38 @@ pub fn ensure_socket_dir(socket_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Bind the daemon Unix socket, safely removing a stale socket only after a failed connect.
-pub fn bind_socket(socket_path: &Path) -> Result<UnixListener> {
+/// Guard holding the daemon's bound Unix socket, exclusive lock file, and PID file.
+pub struct BoundSocket {
+    pub listener: UnixListener,
+    pub path: PathBuf,
+    _lock: fs::File,
+}
+
+impl Drop for BoundSocket {
+    fn drop(&mut self) {
+        cleanup_socket(&self.path);
+    }
+}
+
+/// Bind the daemon Unix socket with an exclusive lock file, safely removing a stale socket
+/// only after acquiring the lock and confirming connect fails.
+pub fn bind_socket(socket_path: &Path) -> Result<BoundSocket> {
     ensure_socket_dir(socket_path)?;
+    let lock_path = socket_path.with_extension("lock");
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open lock file {}", lock_path.display()))?;
+    lock_file.try_lock().with_context(|| {
+        format!(
+            "another tinyasr-dictate daemon holds lock {}",
+            lock_path.display()
+        )
+    })?;
+
     if socket_path.exists() {
         match UnixStream::connect(socket_path) {
             Ok(_) => {
@@ -239,7 +268,11 @@ pub fn bind_socket(socket_path: &Path) -> Result<UnixListener> {
     let _ = fs::set_permissions(socket_path, perms);
     let pid_path = socket_path.with_extension("pid");
     let _ = fs::write(&pid_path, format!("{}\n", std::process::id()));
-    Ok(listener)
+    Ok(BoundSocket {
+        listener,
+        path: socket_path.to_path_buf(),
+        _lock: lock_file,
+    })
 }
 
 pub fn cleanup_socket(socket_path: &Path) {
@@ -361,17 +394,21 @@ mod tests {
     #[test]
     fn bind_socket_protects_live_and_cleans_stale() {
         let sock = unique_sock("bind");
-        let listener = bind_socket(&sock).unwrap();
+        let bound = bind_socket(&sock).unwrap();
         let mode = fs::metadata(sock.parent().unwrap()).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
+        assert!(sock.with_extension("pid").exists());
+        assert!(sock.with_extension("lock").exists());
 
         // Live daemon must not be overwritten.
         assert!(bind_socket(&sock).is_err());
-        drop(listener);
+        drop(bound);
+        assert!(!sock.exists());
 
-        // Once closed, stale socket can be safely replaced.
-        let listener2 = bind_socket(&sock).unwrap();
-        drop(listener2);
+        // Stale socket file without holder can be safely replaced.
+        let _ = fs::write(&sock, b"stale");
+        let bound2 = bind_socket(&sock).unwrap();
+        drop(bound2);
         let _ = fs::remove_dir_all(sock.parent().unwrap());
     }
 }

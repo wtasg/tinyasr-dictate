@@ -47,6 +47,14 @@ pub struct Config {
     pub hotwords: HotwordsConfig,
     #[serde(default)]
     pub lid: LidConfig,
+    #[serde(default)]
+    pub remote_streaming: RemoteStreamingConfig,
+    #[serde(default)]
+    pub transforms: TransformsConfig,
+    #[serde(default)]
+    pub history: HistoryConfig,
+    #[serde(default)]
+    pub hotkey: HotkeyConfig,
     #[serde(default = "default_profiles")]
     pub profiles: BTreeMap<String, ProfileConfig>,
 }
@@ -144,6 +152,7 @@ fn default_cue_volume() -> f32 {
 pub enum InjectionMode {
     #[default]
     Commit,
+    LiveRewrite,
     ClipboardOnly,
 }
 
@@ -232,6 +241,116 @@ fn default_lid_min_confidence() -> f32 {
 
 fn default_lid_onset_ms() -> u32 {
     1_500
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteStreamingConfig {
+    #[serde(default = "default_true")]
+    pub vad_chunking: bool,
+    #[serde(default = "default_silence_ms")]
+    pub silence_ms: u32,
+    #[serde(default = "default_max_utterance_secs")]
+    pub max_utterance_secs: u32,
+    #[serde(default = "default_preroll_ms")]
+    pub preroll_ms: u32,
+    #[serde(default)]
+    pub vad_path: Option<PathBuf>,
+    #[serde(default = "default_upload_retries")]
+    pub max_retries: u32,
+}
+
+impl RemoteStreamingConfig {
+    pub fn resolved_vad_path(&self) -> PathBuf {
+        self.vad_path
+            .clone()
+            .unwrap_or_else(|| Config::default_models_dir().join("silero_vad.onnx"))
+    }
+}
+
+impl Default for RemoteStreamingConfig {
+    fn default() -> Self {
+        Self {
+            vad_chunking: true,
+            silence_ms: default_silence_ms(),
+            max_utterance_secs: default_max_utterance_secs(),
+            preroll_ms: default_preroll_ms(),
+            vad_path: None,
+            max_retries: default_upload_retries(),
+        }
+    }
+}
+
+fn default_silence_ms() -> u32 {
+    600
+}
+
+fn default_max_utterance_secs() -> u32 {
+    20
+}
+
+fn default_preroll_ms() -> u32 {
+    250
+}
+
+fn default_upload_retries() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TransformsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub voice_commands: bool,
+    #[serde(default)]
+    pub replacements: Vec<ReplacementRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplacementRule {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_history_max_entries")]
+    pub max_entries: usize,
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_entries: default_history_max_entries(),
+            path: None,
+        }
+    }
+}
+
+fn default_history_max_entries() -> usize {
+    1_000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeyMode {
+    #[default]
+    Ipc,
+    Evdev,
+    Portal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HotkeyConfig {
+    #[serde(default)]
+    pub mode: HotkeyMode,
+    #[serde(default)]
+    pub push_to_talk_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -466,6 +585,10 @@ impl Default for Config {
             injection: InjectionConfig::default(),
             hotwords: HotwordsConfig::default(),
             lid: LidConfig::default(),
+            remote_streaming: RemoteStreamingConfig::default(),
+            transforms: TransformsConfig::default(),
+            history: HistoryConfig::default(),
+            hotkey: HotkeyConfig::default(),
             profiles: default_profiles(),
         }
     }
@@ -481,18 +604,25 @@ impl Config {
     }
 
     pub fn default_models_dir() -> PathBuf {
-        let local_models = PathBuf::from("models");
-        if local_models.is_dir() {
-            if let Ok(abs) = fs::canonicalize(&local_models) {
-                return abs;
-            }
-            if let Ok(cwd) = std::env::current_dir() {
-                return cwd.join(local_models);
-            }
+        if let Ok(env_dir) = std::env::var("TINYASR_MODELS_DIR")
+            && !env_dir.is_empty()
+        {
+            return PathBuf::from(env_dir);
         }
         if let Some(dir) = dirs::data_dir() {
-            dir.join("tinyasr-dictate").join("models")
-        } else if let Ok(cwd) = std::env::current_dir() {
+            let xdg = dir.join("tinyasr-dictate").join("models");
+            if xdg.is_dir() {
+                return xdg;
+            }
+            let local_models = PathBuf::from("models");
+            if local_models.is_dir()
+                && let Ok(abs) = fs::canonicalize(&local_models)
+            {
+                return abs;
+            }
+            return xdg;
+        }
+        if let Ok(cwd) = std::env::current_dir() {
             cwd.join("models")
         } else {
             PathBuf::from("models")

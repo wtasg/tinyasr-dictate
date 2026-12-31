@@ -7,13 +7,31 @@ use anyhow::{Context, Result, bail};
 use crate::audio;
 use crate::config::{InjectionConfig, InjectionMode, ReplacePolicy};
 
-/// Append-only text injector for Phase 1 (`live_rewrite` is deferred to Phase 4).
+/// Text injector supporting append-only `commit` and opt-in `live_rewrite`.
 pub trait TextInjector: Send + Sync {
     fn name(&self) -> &'static str;
     fn is_clipboard_only(&self) -> bool {
         false
     }
     fn inject(&self, text: &str) -> Result<()>;
+    fn inject_backspaces(&self, _count: usize) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Compute `(backspaces, append)` to transform `prev` into `next` using Unicode chars
+/// (safe for ASCII, accented Latin, Cyrillic, and emoji without byte-boundary panics).
+pub fn compute_rewrite_diff(prev: &str, next: &str) -> (usize, String) {
+    let prev_chars: Vec<char> = prev.chars().collect();
+    let next_chars: Vec<char> = next.chars().collect();
+    let common = prev_chars
+        .iter()
+        .zip(next_chars.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let backspaces = prev_chars.len() - common;
+    let append: String = next_chars[common..].iter().collect();
+    (backspaces, append)
 }
 
 /// Snapshot of system capabilities used to select a *usable* injector (not merely installed).
@@ -170,41 +188,108 @@ pub fn handle_replace_for_injection(policy: &ReplacePolicy, formatted: &str) -> 
 
 pub fn build_injector(cfg: &InjectionConfig, clipboard_backend: &str) -> Box<dyn TextInjector> {
     let probe = EnvironmentProbe::detect();
-    match probe.select_backend(cfg) {
+    let kind = probe.select_backend(cfg);
+    let paste_shortcut = cfg.paste_shortcut.clone();
+    let prefer_paste = cfg.prefer_clipboard_paste;
+    let cb = clipboard_backend.to_string();
+    match kind {
         InjectorKind::Ydotool => Box::new(CommandInjector {
-            name: "ydotool",
+            kind,
             bin: "ydotool",
             prefix_args: &["type", "--key-delay", "0", "--"],
+            clipboard_backend: cb,
+            prefer_clipboard_paste: prefer_paste,
+            paste_shortcut,
         }),
         InjectorKind::Wtype => Box::new(CommandInjector {
-            name: "wtype",
+            kind,
             bin: "wtype",
             prefix_args: &["--"],
+            clipboard_backend: cb,
+            prefer_clipboard_paste: prefer_paste,
+            paste_shortcut,
         }),
         InjectorKind::Xdotool => Box::new(CommandInjector {
-            name: "xdotool",
+            kind,
             bin: "xdotool",
             prefix_args: &["type", "--clearmodifiers", "--delay", "0", "--"],
+            clipboard_backend: cb,
+            prefer_clipboard_paste: prefer_paste,
+            paste_shortcut,
         }),
-        InjectorKind::ClipboardOnly => Box::new(ClipboardInjector {
-            backend: clipboard_backend.to_string(),
-        }),
+        InjectorKind::ClipboardOnly => Box::new(ClipboardInjector { backend: cb }),
     }
 }
 
 struct CommandInjector {
-    name: &'static str,
+    kind: InjectorKind,
     bin: &'static str,
     prefix_args: &'static [&'static str],
+    clipboard_backend: String,
+    prefer_clipboard_paste: bool,
+    paste_shortcut: String,
+}
+
+impl CommandInjector {
+    fn send_paste_shortcut(&self) -> Result<()> {
+        let shift = self.paste_shortcut.to_ascii_lowercase().contains("shift");
+        let status = match self.kind {
+            InjectorKind::Xdotool => {
+                let chord = if shift { "ctrl+shift+v" } else { "ctrl+v" };
+                Command::new("xdotool")
+                    .args(["key", "--clearmodifiers", chord])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .status()
+            }
+            InjectorKind::Wtype => {
+                let mut cmd = Command::new("wtype");
+                cmd.args(["-M", "ctrl"]);
+                if shift {
+                    cmd.args(["-M", "shift"]);
+                }
+                cmd.args(["-k", "v", "-m", "ctrl"]);
+                if shift {
+                    cmd.args(["-m", "shift"]);
+                }
+                cmd.stdout(Stdio::null()).stderr(Stdio::piped()).status()
+            }
+            InjectorKind::Ydotool => {
+                // Linux evdev keycodes: KEY_LEFTCTRL=29, KEY_LEFTSHIFT=42, KEY_V=47.
+                let args: Vec<&str> = if shift {
+                    vec!["key", "29:1", "42:1", "47:1", "47:0", "42:0", "29:0"]
+                } else {
+                    vec!["key", "29:1", "47:1", "47:0", "29:0"]
+                };
+                Command::new("ydotool")
+                    .args(args)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .status()
+            }
+            InjectorKind::ClipboardOnly => return Ok(()),
+        }
+        .with_context(|| format!("failed to send paste shortcut via {}", self.bin))?;
+        if !status.success() {
+            bail!("{} paste shortcut exited with {status}", self.bin);
+        }
+        Ok(())
+    }
 }
 
 impl TextInjector for CommandInjector {
     fn name(&self) -> &'static str {
-        self.name
+        self.kind.as_str()
     }
 
     fn inject(&self, text: &str) -> Result<()> {
         if text.is_empty() {
+            return Ok(());
+        }
+        if self.prefer_clipboard_paste
+            && audio::copy_to_clipboard(text, &self.clipboard_backend).is_ok()
+            && self.send_paste_shortcut().is_ok()
+        {
             return Ok(());
         }
         let status = Command::new(self.bin)
@@ -216,6 +301,41 @@ impl TextInjector for CommandInjector {
             .with_context(|| format!("failed to run {}", self.bin))?;
         if !status.success() {
             bail!("{} exited with {status}", self.bin);
+        }
+        Ok(())
+    }
+
+    fn inject_backspaces(&self, count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let status = match self.kind {
+            InjectorKind::Xdotool => Command::new("xdotool")
+                .args(["key", "--repeat", &count.to_string(), "BackSpace"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .status(),
+            InjectorKind::Wtype => {
+                let mut cmd = Command::new("wtype");
+                for _ in 0..count {
+                    cmd.args(["-k", "BackSpace"]);
+                }
+                cmd.stdout(Stdio::null()).stderr(Stdio::piped()).status()
+            }
+            InjectorKind::Ydotool => {
+                // Linux evdev KEY_BACKSPACE = 14.
+                let mut cmd = Command::new("ydotool");
+                cmd.arg("key");
+                for _ in 0..count {
+                    cmd.args(["14:1", "14:0"]);
+                }
+                cmd.stdout(Stdio::null()).stderr(Stdio::piped()).status()
+            }
+            InjectorKind::ClipboardOnly => return Ok(()),
+        }
+        .with_context(|| format!("failed to inject backspaces via {}", self.bin))?;
+        if !status.success() {
+            bail!("{} backspace exited with {status}", self.bin);
         }
         Ok(())
     }
@@ -311,5 +431,14 @@ mod tests {
             handle_replace_for_injection(&ReplacePolicy::LogOnly, " A\n\nB ").as_deref(),
             Some("A\n\nB")
         );
+    }
+
+    #[test]
+    fn rewrite_diff_handles_unicode_and_emoji() {
+        assert_eq!(compute_rewrite_diff("hello worl", "hello world"), (0, "d".into()));
+        assert_eq!(compute_rewrite_diff("café", "cafe"), (1, "e".into()));
+        assert_eq!(compute_rewrite_diff("Привет мир", "Привет всем"), (3, "всем".into()));
+        assert_eq!(compute_rewrite_diff("hi 🎙", "hi 🔇"), (1, "🔇".into()));
+        assert_eq!(compute_rewrite_diff("same", "same"), (0, "".into()));
     }
 }
