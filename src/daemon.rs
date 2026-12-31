@@ -121,7 +121,7 @@ fn play_cue(enabled: bool, cue: AudioCue) {
 pub fn run_daemon(cfg: Config, profile_name: String, socket_override: Option<&Path>) -> Result<()> {
     let socket_path =
         ipc::default_socket_path(socket_override.or(cfg.daemon.socket_path.as_deref()));
-    let listener = ipc::bind_socket(&socket_path)?;
+    let bound = ipc::bind_socket(&socket_path)?;
     let injector_box: Arc<Box<dyn TextInjector>> =
         Arc::from(injector::build_injector(&cfg.injection, &cfg.clipboard.backend));
     let injector_name = injector_box.name().to_string();
@@ -164,7 +164,7 @@ pub fn run_daemon(cfg: Config, profile_name: String, socket_override: Option<&Pa
         socket_path.display()
     );
 
-    for stream in listener.incoming() {
+    for stream in bound.listener.incoming() {
         let stream = match stream {
             Ok(s) => s,
             Err(e) => {
@@ -581,4 +581,84 @@ fn run_remote_worker(
     let mut guard = shared.lock().unwrap();
     guard.status.partial = text;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::injector::TextInjector;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct NoopInjector;
+    impl TextInjector for NoopInjector {
+        fn name(&self) -> &'static str {
+            "noop"
+        }
+        fn inject(&self, _text: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn daemon_ipc_roundtrip_status_switch_lang_stop_shutdown() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sock = std::path::PathBuf::from(format!("/tmp/tinyasr-daemon-test-{nanos}/daemon.sock"));
+        let bound = ipc::bind_socket(&sock).unwrap();
+
+        let shared = Arc::new(Mutex::new(SharedState {
+            config: Config::default(),
+            profile_name: "local".into(),
+            lang_override: None,
+            status: StatusSnapshot::new("local", "en", "noop"),
+            local_engine: None,
+            active_mic: None,
+            shutdown: false,
+        }));
+        let injector: Arc<Box<dyn TextInjector>> = Arc::new(Box::new(NoopInjector));
+
+        let shared_srv = Arc::clone(&shared);
+        let inj_srv = Arc::clone(&injector);
+        let handle = thread::spawn(move || {
+            for stream in bound.listener.incoming() {
+                if let Ok(s) = stream {
+                    handle_connection(s, &shared_srv, &inj_srv);
+                    if shared_srv.lock().is_ok_and(|g| g.shutdown) {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let st = ipc::send_command(&sock, IpcCommand::Status).unwrap();
+        assert!(st.ok);
+        assert_eq!(st.status.unwrap().state, DaemonState::Idle);
+
+        let sw = ipc::send_command(
+            &sock,
+            IpcCommand::SwitchProfile {
+                name: "groq".into(),
+            },
+        )
+        .unwrap();
+        assert!(sw.ok);
+        assert_eq!(sw.status.unwrap().profile, "groq");
+
+        let sl = ipc::send_command(&sock, IpcCommand::SetLang { lang: "uk".into() }).unwrap();
+        assert!(sl.ok);
+        assert_eq!(sl.status.unwrap().lang, "uk");
+
+        // Idempotent stop while idle.
+        let stop = ipc::send_command(&sock, IpcCommand::Stop).unwrap();
+        assert!(stop.ok);
+        assert_eq!(stop.message.as_deref(), Some("already idle"));
+
+        let sd = ipc::send_command(&sock, IpcCommand::Shutdown).unwrap();
+        assert!(sd.ok);
+
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+    }
 }
