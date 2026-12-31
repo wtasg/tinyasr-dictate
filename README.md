@@ -62,10 +62,12 @@ tinyasr-dictate switch-profile groq
 tinyasr-dictate set-lang ru    # applies to next session (runtime-only)
 ```
 
-- **GNOME:** run `./scripts/gnome-hotkey.sh --execute` (idempotent, backs up previous keybindings).
+- **GNOME:** run `./scripts/gnome-hotkey.sh --execute` (idempotent, preserves first backup, supports `--restore`).
 - **KDE:** System Settings → Shortcuts → Custom Command → `~/.cargo/bin/tinyasr-dictate toggle`.
 - **Sway:** `bindsym $mod+Alt+d exec ~/.cargo/bin/tinyasr-dictate toggle`
 - **Hyprland:** `bind = SUPER ALT, D, exec, ~/.cargo/bin/tinyasr-dictate toggle`
+
+> **Note on `tinypar` `Replace` in `commit` mode:** In live daemon mode, words are typed append-only as each sentence commits. When `tinypar` emits a final `Replace(formatted)` event on finish, it is never re-typed over already-injected text (`replace_policy = "ignore"` by default, or `"log_only"` to print the reformatted text to stderr).
 
 ## Setup & First Run
 

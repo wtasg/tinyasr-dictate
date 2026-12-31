@@ -21,6 +21,7 @@ Options:
   --execute       Apply the keybinding change (or remove with --remove).
   --binding KEY   GTK accelerator string (default: <Super><Alt>d).
   --remove        Remove the tinyasr-dictate shortcut entry.
+  --restore       Restore the original custom-keybindings list from backup.
   -h, --help      Show this help message and exit.
 EOF
 }
@@ -31,6 +32,7 @@ while [[ $# -gt 0 ]]; do
         --execute) DRY_RUN=0; shift ;;
         --binding) BINDING="$2"; shift 2 ;;
         --remove) ACTION="remove"; shift ;;
+        --restore) ACTION="restore"; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Error: unknown argument '$1'" >&2; usage >&2; exit 1 ;;
     esac
@@ -72,12 +74,29 @@ PY
 
 KEY_SCHEMA="org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${SLOT_PATH}"
 
-if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[dry-run] backup '$CURRENT' -> $BACKUP_FILE"
-else
-    mkdir -p "$(dirname "$BACKUP_FILE")"
-    printf '%s\n' "$CURRENT" > "$BACKUP_FILE"
-    echo "Backed up previous list to $BACKUP_FILE"
+if [[ "$ACTION" == "restore" ]]; then
+    if [[ ! -f "$BACKUP_FILE" ]]; then
+        echo "Error: backup file not found at $BACKUP_FILE" >&2
+        exit 1
+    fi
+    SAVED="$(cat "$BACKUP_FILE")"
+    run_cmd gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "$SAVED"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        echo "Re-run with --execute to restore."
+    fi
+    exit 0
+fi
+
+if [[ "$ACTION" == "set" ]]; then
+    if [[ -f "$BACKUP_FILE" ]]; then
+        echo "Keeping existing backup: $BACKUP_FILE"
+    elif [[ "$DRY_RUN" -eq 1 ]]; then
+        echo "[dry-run] backup '$CURRENT' -> $BACKUP_FILE"
+    else
+        mkdir -p "$(dirname "$BACKUP_FILE")"
+        printf '%s\n' "$CURRENT" > "$BACKUP_FILE"
+        echo "Backed up previous list to $BACKUP_FILE"
+    fi
 fi
 
 run_cmd gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "$NEW_LIST"
