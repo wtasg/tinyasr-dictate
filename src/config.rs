@@ -39,6 +39,14 @@ pub struct Config {
     pub clipboard: ClipboardConfig,
     #[serde(default)]
     pub server: ServerConfig,
+    #[serde(default)]
+    pub daemon: DaemonConfig,
+    #[serde(default)]
+    pub injection: InjectionConfig,
+    #[serde(default)]
+    pub hotwords: HotwordsConfig,
+    #[serde(default)]
+    pub lid: LidConfig,
     #[serde(default = "default_profiles")]
     pub profiles: BTreeMap<String, ProfileConfig>,
 }
@@ -102,6 +110,128 @@ impl Default for ServerConfig {
             api_key_env: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonConfig {
+    #[serde(default)]
+    pub socket_path: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub preload_local_model: bool,
+    #[serde(default = "default_true")]
+    pub audio_cues: bool,
+    #[serde(default = "default_cue_volume")]
+    pub cue_volume: f32,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            socket_path: None,
+            preload_local_model: true,
+            audio_cues: true,
+            cue_volume: default_cue_volume(),
+        }
+    }
+}
+
+fn default_cue_volume() -> f32 {
+    0.25
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InjectionMode {
+    #[default]
+    Commit,
+    ClipboardOnly,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplacePolicy {
+    #[default]
+    Ignore,
+    LogOnly,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InjectionConfig {
+    #[serde(default)]
+    pub mode: InjectionMode,
+    #[serde(default = "default_auto")]
+    pub backend: String,
+    #[serde(default = "default_paste_shortcut")]
+    pub paste_shortcut: String,
+    #[serde(default = "default_true")]
+    pub trailing_space: bool,
+    #[serde(default)]
+    pub prefer_clipboard_paste: bool,
+    #[serde(default)]
+    pub replace_policy: ReplacePolicy,
+}
+
+impl Default for InjectionConfig {
+    fn default() -> Self {
+        Self {
+            mode: InjectionMode::Commit,
+            backend: default_auto(),
+            paste_shortcut: default_paste_shortcut(),
+            trailing_space: true,
+            prefer_clipboard_paste: false,
+            replace_policy: ReplacePolicy::Ignore,
+        }
+    }
+}
+
+fn default_paste_shortcut() -> String {
+    "ctrl+v".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HotwordsConfig {
+    #[serde(default = "default_hotword_score")]
+    pub score: f32,
+    #[serde(default)]
+    pub phrases: Vec<String>,
+}
+
+impl Default for HotwordsConfig {
+    fn default() -> Self {
+        Self {
+            score: default_hotword_score(),
+            phrases: Vec::new(),
+        }
+    }
+}
+
+fn default_hotword_score() -> f32 {
+    1.5
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LidConfig {
+    #[serde(default = "default_lid_min_confidence")]
+    pub min_confidence: f32,
+    #[serde(default = "default_lid_onset_ms")]
+    pub onset_ms: u32,
+}
+
+impl Default for LidConfig {
+    fn default() -> Self {
+        Self {
+            min_confidence: default_lid_min_confidence(),
+            onset_ms: default_lid_onset_ms(),
+        }
+    }
+}
+
+fn default_lid_min_confidence() -> f32 {
+    0.55
+}
+
+fn default_lid_onset_ms() -> u32 {
+    1_500
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -225,6 +355,23 @@ impl ProfileConfig {
         self.response_format.as_deref().unwrap_or("json")
     }
 
+    pub fn is_non_loopback_http(&self) -> bool {
+        let Some(base) = self.base_url.as_deref() else {
+            return false;
+        };
+        let lower = base.trim().to_ascii_lowercase();
+        let Some(rest) = lower.strip_prefix("http://") else {
+            return false;
+        };
+        let host_port = rest.split('/').next().unwrap_or("");
+        let host = if let Some(stripped) = host_port.strip_prefix('[') {
+            stripped.split(']').next().unwrap_or("")
+        } else {
+            host_port.split(':').next().unwrap_or("")
+        };
+        !matches!(host, "localhost" | "127.0.0.1" | "::1" | "")
+    }
+
     pub fn transcription_url(&self) -> Result<String> {
         let base = self
             .base_url
@@ -315,6 +462,10 @@ impl Default for Config {
             audio: AudioConfig::default(),
             clipboard: ClipboardConfig::default(),
             server: ServerConfig::default(),
+            daemon: DaemonConfig::default(),
+            injection: InjectionConfig::default(),
+            hotwords: HotwordsConfig::default(),
+            lid: LidConfig::default(),
             profiles: default_profiles(),
         }
     }
@@ -332,10 +483,17 @@ impl Config {
     pub fn default_models_dir() -> PathBuf {
         let local_models = PathBuf::from("models");
         if local_models.is_dir() {
-            return local_models;
+            if let Ok(abs) = fs::canonicalize(&local_models) {
+                return abs;
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                return cwd.join(local_models);
+            }
         }
         if let Some(dir) = dirs::data_dir() {
             dir.join("tinyasr-dictate").join("models")
+        } else if let Ok(cwd) = std::env::current_dir() {
+            cwd.join("models")
         } else {
             PathBuf::from("models")
         }
@@ -462,5 +620,25 @@ base_url = "http://10.0.0.2:8765/v1"
             Some("direct-key".to_string())
         );
         assert!(resolve_secret(Some(""), Some("TINYASR_DEFINITELY_UNSET_VAR")).is_none());
+    }
+
+    #[test]
+    fn default_models_dir_is_absolute() {
+        let dir = Config::default_models_dir();
+        assert!(dir.is_absolute(), "expected absolute path, got {}", dir.display());
+    }
+
+    #[test]
+    fn non_loopback_http_detection() {
+        let mut p = ProfileConfig::remote("http://127.0.0.1:8765/v1", "tinyasr", "en", None);
+        assert!(!p.is_non_loopback_http());
+        p.base_url = Some("http://localhost:8765/v1".into());
+        assert!(!p.is_non_loopback_http());
+        p.base_url = Some("http://[::1]:8765/v1".into());
+        assert!(!p.is_non_loopback_http());
+        p.base_url = Some("https://api.openai.com/v1".into());
+        assert!(!p.is_non_loopback_http());
+        p.base_url = Some("http://192.168.1.50:8765/v1".into());
+        assert!(p.is_non_loopback_http());
     }
 }
