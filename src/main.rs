@@ -1,6 +1,7 @@
 mod audio;
 mod backend;
 mod config;
+mod injector;
 mod ipc;
 mod server;
 mod setup;
