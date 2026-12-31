@@ -106,6 +106,11 @@ pub fn append_entry_at(
     Ok(())
 }
 
+pub fn get_entry_by_id(path: &Path, id: u64) -> Result<Option<HistoryEntry>> {
+    let entries = read_entries(path)?;
+    Ok(entries.into_iter().find(|e| e.id == id))
+}
+
 pub fn clear_history(path: &Path) -> Result<()> {
     if path.exists() {
         fs::remove_file(path)?;
@@ -135,6 +140,9 @@ mod tests {
         assert_eq!(entries[0].text, "second");
         assert_eq!(entries[1].id, 3);
         assert_eq!(entries[1].text, "third");
+
+        assert!(get_entry_by_id(&path, 1).unwrap().is_none());
+        assert_eq!(get_entry_by_id(&path, 2).unwrap().unwrap().text, "second");
 
         clear_history(&path).unwrap();
         assert!(read_entries(&path).unwrap().is_empty());

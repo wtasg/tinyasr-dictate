@@ -259,6 +259,14 @@ pub struct RemoteStreamingConfig {
     pub max_retries: u32,
 }
 
+impl RemoteStreamingConfig {
+    pub fn resolved_vad_path(&self) -> PathBuf {
+        self.vad_path
+            .clone()
+            .unwrap_or_else(|| Config::default_models_dir().join("silero_vad.onnx"))
+    }
+}
+
 impl Default for RemoteStreamingConfig {
     fn default() -> Self {
         Self {

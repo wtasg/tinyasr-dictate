@@ -458,6 +458,21 @@ fn inject_with_transforms(
     Ok(())
 }
 
+fn inject_rewrite_diff(
+    injector: &Arc<Box<dyn TextInjector>>,
+    prev: &str,
+    next: &str,
+) -> Result<usize> {
+    let (bs, append) = injector::compute_rewrite_diff(prev, next);
+    if bs > 0 {
+        injector.inject_backspaces(bs)?;
+    }
+    if !append.is_empty() {
+        injector.inject(&append)?;
+    }
+    Ok(append.chars().count())
+}
+
 fn apply_transcript_update(
     shared: &Arc<Mutex<SharedState>>,
     cfg: &Config,
@@ -470,15 +485,8 @@ fn apply_transcript_update(
     if !injector.is_clipboard_only() {
         if cfg.injection.mode == InjectionMode::LiveRewrite {
             let target = format_inline(&update.committed, &update.partial);
-            let (bs, append) = injector::compute_rewrite_diff(injected_text, &target);
-            if bs > 0 {
-                injector.inject_backspaces(bs)?;
-            }
-            if !append.is_empty() {
-                injector.inject(&append)?;
-            }
+            *last_chunk_len = inject_rewrite_diff(injector, injected_text, &target)?;
             *injected_text = target;
-            *last_chunk_len = append.chars().count();
         } else {
             let delta = injector::commit_delta(&update.committed, injected_text);
             if !delta.is_empty() {
@@ -583,13 +591,7 @@ fn run_local_worker(
             let _ = injector.inject(&final_text);
         }
     } else if cfg.injection.mode == InjectionMode::LiveRewrite {
-        let (bs, append) = injector::compute_rewrite_diff(&injected_text, &final_text);
-        if bs > 0 {
-            injector.inject_backspaces(bs)?;
-        }
-        if !append.is_empty() {
-            injector.inject(&append)?;
-        }
+        let _ = inject_rewrite_diff(injector, &injected_text, &final_text)?;
     } else {
         let delta = injector::commit_delta(&final_text, &injected_text);
         if !delta.is_empty() {
@@ -636,6 +638,39 @@ fn upload_with_retry(profile: &ProfileConfig, pcm: &[f32], sample_rate: u32, ret
     }
 }
 
+fn handle_upload_result(
+    seq: u64,
+    res: Result<String>,
+    ordered: &mut OrderedResults<String>,
+    collected: &mut String,
+    cfg: &Config,
+    injector: &Arc<Box<dyn TextInjector>>,
+    last_chunk_len: &mut usize,
+) {
+    let text = match res {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("remote utterance #{seq} failed (skipping to keep ordering): {e}");
+            String::new()
+        }
+    };
+    for ready in ordered.insert(seq, text) {
+        let trimmed = ready.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !collected.is_empty() {
+            collected.push(' ');
+        }
+        collected.push_str(trimmed);
+        if !injector.is_clipboard_only()
+            && let Err(e) = inject_with_transforms(cfg, injector, &ready, last_chunk_len)
+        {
+            eprintln!("injection warning for utterance #{seq}: {e}");
+        }
+    }
+}
+
 fn run_remote_worker(
     shared: &Arc<Mutex<SharedState>>,
     cfg: &Config,
@@ -643,11 +678,7 @@ fn run_remote_worker(
     mic: &Arc<ActiveMic>,
     injector: &Arc<Box<dyn TextInjector>>,
 ) -> Result<()> {
-    let vad_path = cfg
-        .remote_streaming
-        .vad_path
-        .clone()
-        .unwrap_or_else(|| Config::default_models_dir().join("silero_vad.onnx"));
+    let vad_path = cfg.remote_streaming.resolved_vad_path();
     let vad_model = if cfg.remote_streaming.vad_chunking && vad_path.exists() {
         std::fs::read(&vad_path)
             .ok()
@@ -657,114 +688,129 @@ fn run_remote_worker(
     };
 
     if let Some(vad) = vad_model {
-        let mut vad_state = tinyasr::VadState::new();
-        let mut chunker = UtteranceChunker::new(
-            cfg.audio.sample_rate,
-            cfg.remote_streaming.preroll_ms,
-            cfg.remote_streaming.silence_ms,
-            cfg.remote_streaming.max_utterance_secs,
-        );
-        let mut vad_buf: Vec<f32> = Vec::new();
-        let (tx, rx) = std::sync::mpsc::channel::<(u64, Result<String>)>();
-        let mut in_flight = 0usize;
-        let mut ordered = OrderedResults::new();
-        let mut collected = String::new();
-        let mut last_chunk_len = 0usize;
-        let started_at = Instant::now();
-        let retries = cfg.remote_streaming.max_retries;
+        run_remote_vad_worker(shared, cfg, profile, mic, injector, vad)
+    } else {
+        run_remote_batch_worker(shared, cfg, profile, mic, injector)
+    }
+}
 
-        let spawn_upload = |seq: u64, pcm: Vec<f32>, in_flight: &mut usize| {
-            *in_flight += 1;
-            let tx_c = tx.clone();
-            let p_c = profile.clone();
-            let sr = cfg.audio.sample_rate;
-            thread::spawn(move || {
-                let res = upload_with_retry(&p_c, &pcm, sr, retries);
-                let _ = tx_c.send((seq, res));
-            });
-        };
+fn run_remote_vad_worker(
+    shared: &Arc<Mutex<SharedState>>,
+    cfg: &Config,
+    profile: &ProfileConfig,
+    mic: &Arc<ActiveMic>,
+    injector: &Arc<Box<dyn TextInjector>>,
+    vad: tinyasr::Vad,
+) -> Result<()> {
+    let mut vad_state = tinyasr::VadState::new();
+    let mut chunker = UtteranceChunker::new(
+        cfg.audio.sample_rate,
+        cfg.remote_streaming.preroll_ms,
+        cfg.remote_streaming.silence_ms,
+        cfg.remote_streaming.max_utterance_secs,
+    );
+    let mut vad_buf: Vec<f32> = Vec::new();
+    let (tx, rx) = std::sync::mpsc::channel::<(u64, Result<String>)>();
+    let mut in_flight = 0usize;
+    let mut ordered = OrderedResults::new();
+    let mut collected = String::new();
+    let mut last_chunk_len = 0usize;
+    let started_at = Instant::now();
+    let retries = cfg.remote_streaming.max_retries;
 
-        stream_mic(shared, cfg, mic, |samples, elapsed| {
-            vad_buf.extend_from_slice(samples);
-            while vad_buf.len() >= 512 {
-                let frame: Vec<f32> = vad_buf.drain(..512).collect();
-                let is_speech = vad.chunk(&mut vad_state, &frame) >= 0.5;
-                if let Some((seq, pcm)) = chunker.push(&frame, is_speech) {
-                    spawn_upload(seq, pcm, &mut in_flight);
-                }
-            }
-            while let Ok((seq, res)) = rx.try_recv() {
-                in_flight = in_flight.saturating_sub(1);
-                if let Ok(text) = res {
-                    for ready in ordered.insert(seq, text) {
-                        if !ready.trim().is_empty() {
-                            if !collected.is_empty() {
-                                collected.push(' ');
-                            }
-                            collected.push_str(ready.trim());
-                            if !injector.is_clipboard_only() {
-                                let _ = inject_with_transforms(cfg, injector, &ready, &mut last_chunk_len);
-                            }
-                        }
-                    }
-                }
-            }
-            let mut guard = shared.lock().unwrap();
-            guard.status.elapsed_secs = elapsed;
-            guard.status.queue_depth = in_flight;
-            guard.status.partial = collected.clone();
-            Ok(())
-        })?;
+    let spawn_upload = |seq: u64, pcm: Vec<f32>, in_flight: &mut usize| {
+        *in_flight += 1;
+        let tx_c = tx.clone();
+        let p_c = profile.clone();
+        let sr = cfg.audio.sample_rate;
+        thread::spawn(move || {
+            let res = upload_with_retry(&p_c, &pcm, sr, retries);
+            let _ = tx_c.send((seq, res));
+        });
+    };
 
-        if let Some((seq, pcm)) = chunker.flush() {
-            spawn_upload(seq, pcm, &mut in_flight);
-        }
-        {
-            let mut guard = shared.lock().unwrap();
-            guard.status.queue_depth = in_flight;
-            guard.transition(DaemonState::Uploading);
-        }
-        drop(tx);
-        while in_flight > 0 {
-            if let Ok((seq, res)) = rx.recv() {
-                in_flight = in_flight.saturating_sub(1);
-                if let Ok(text) = res {
-                    for ready in ordered.insert(seq, text) {
-                        if !ready.trim().is_empty() {
-                            if !collected.is_empty() {
-                                collected.push(' ');
-                            }
-                            collected.push_str(ready.trim());
-                            if !injector.is_clipboard_only() {
-                                let _ = inject_with_transforms(cfg, injector, &ready, &mut last_chunk_len);
-                            }
-                        }
-                    }
-                }
-                let mut guard = shared.lock().unwrap();
-                guard.status.queue_depth = in_flight;
-            } else {
-                break;
+    stream_mic(shared, cfg, mic, |samples, elapsed| {
+        vad_buf.extend_from_slice(samples);
+        while vad_buf.len() >= 512 {
+            let frame: Vec<f32> = vad_buf.drain(..512).collect();
+            let is_speech = vad.chunk(&mut vad_state, &frame) >= 0.5;
+            if let Some((seq, pcm)) = chunker.push(&frame, is_speech) {
+                spawn_upload(seq, pcm, &mut in_flight);
             }
         }
-        if injector.is_clipboard_only() && !collected.is_empty() {
-            let _ = injector.inject(&collected);
+        while let Ok((seq, res)) = rx.try_recv() {
+            in_flight = in_flight.saturating_sub(1);
+            handle_upload_result(
+                seq,
+                res,
+                &mut ordered,
+                &mut collected,
+                cfg,
+                injector,
+                &mut last_chunk_len,
+            );
         }
         let mut guard = shared.lock().unwrap();
-        guard.status.queue_depth = 0;
+        guard.status.elapsed_secs = elapsed;
+        guard.status.queue_depth = in_flight;
         guard.status.partial = collected.clone();
-        let pname = guard.profile_name.clone();
-        drop(guard);
-        let _ = history::append_entry(
-            &cfg.history,
-            &pname,
-            &profile.lang,
-            started_at.elapsed().as_secs_f32(),
-            &collected,
-        );
-        return Ok(());
-    }
+        Ok(())
+    })?;
 
+    if let Some((seq, pcm)) = chunker.flush() {
+        spawn_upload(seq, pcm, &mut in_flight);
+    }
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.status.queue_depth = in_flight;
+        guard.transition(DaemonState::Uploading);
+    }
+    drop(tx);
+    while in_flight > 0 {
+        if let Ok((seq, res)) = rx.recv() {
+            in_flight = in_flight.saturating_sub(1);
+            handle_upload_result(
+                seq,
+                res,
+                &mut ordered,
+                &mut collected,
+                cfg,
+                injector,
+                &mut last_chunk_len,
+            );
+            let mut guard = shared.lock().unwrap();
+            guard.status.queue_depth = in_flight;
+        } else {
+            break;
+        }
+    }
+    if injector.is_clipboard_only() && !collected.is_empty() {
+        let _ = injector.inject(&collected);
+    }
+    let mut guard = shared.lock().unwrap();
+    guard.status.queue_depth = 0;
+    guard.status.partial = collected.clone();
+    let pname = guard.profile_name.clone();
+    drop(guard);
+    if let Err(e) = history::append_entry(
+        &cfg.history,
+        &pname,
+        &profile.lang,
+        started_at.elapsed().as_secs_f32(),
+        &collected,
+    ) {
+        eprintln!("warning: failed to write history: {e}");
+    }
+    Ok(())
+}
+
+fn run_remote_batch_worker(
+    shared: &Arc<Mutex<SharedState>>,
+    cfg: &Config,
+    profile: &ProfileConfig,
+    mic: &Arc<ActiveMic>,
+    injector: &Arc<Box<dyn TextInjector>>,
+) -> Result<()> {
     let mut all_samples: Vec<f32> = Vec::new();
     let started_at = Instant::now();
     stream_mic(shared, cfg, mic, |samples, elapsed| {
@@ -797,13 +843,15 @@ fn run_remote_worker(
     let pname = guard.profile_name.clone();
     guard.status.partial = text.clone();
     drop(guard);
-    let _ = history::append_entry(
+    if let Err(e) = history::append_entry(
         &cfg.history,
         &pname,
         &profile.lang,
         started_at.elapsed().as_secs_f32(),
         &text,
-    );
+    ) {
+        eprintln!("warning: failed to write history: {e}");
+    }
     Ok(())
 }
 

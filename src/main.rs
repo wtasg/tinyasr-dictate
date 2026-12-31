@@ -415,10 +415,7 @@ fn main() -> Result<()> {
                     Ok(())
                 }
                 HistoryAction::Copy { id } => {
-                    let entries = history::read_entries(&path)?;
-                    let entry = entries
-                        .into_iter()
-                        .find(|e| e.id == id)
+                    let entry = history::get_entry_by_id(&path, id)?
                         .with_context(|| format!("history entry #{id} not found"))?;
                     let msg = audio::copy_to_clipboard(&entry.text, &cfg.clipboard.backend)?;
                     println!("{msg}");
@@ -761,11 +758,7 @@ fn run_doctor(cfg: &Config, cfg_path: &std::path::Path) -> Result<()> {
         if probe.xdotool_usable() { "ok" } else if probe.has_xdotool { "unusable" } else { "no" },
     );
 
-    let vad_path = cfg
-        .remote_streaming
-        .vad_path
-        .clone()
-        .unwrap_or_else(|| Config::default_models_dir().join("silero_vad.onnx"));
+    let vad_path = cfg.remote_streaming.resolved_vad_path();
     println!(
         "  {:<20} {}",
         "remote VAD",

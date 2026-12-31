@@ -157,4 +157,12 @@ mod tests {
         assert_eq!(ordered.insert(0, "first"), vec!["first", "second", "third"]);
         assert_eq!(ordered.insert(3, "fourth"), vec!["fourth"]);
     }
+
+    #[test]
+    fn ordered_results_advances_past_failed_slot() {
+        let mut ordered = OrderedResults::new();
+        assert!(ordered.insert(1, "second").is_empty());
+        // Slot 0 failed; inserting empty string unblocks slot 1.
+        assert_eq!(ordered.insert(0, ""), vec!["", "second"]);
+    }
 }
