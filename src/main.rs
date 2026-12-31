@@ -641,6 +641,42 @@ fn run_doctor(cfg: &Config, cfg_path: &std::path::Path) -> Result<()> {
         );
     }
 
+    let probe = injector::EnvironmentProbe::detect();
+    let selected = probe.select_backend(&cfg.injection);
+    let injector_status = if selected == injector::InjectorKind::ClipboardOnly {
+        if probe.has_clipboard {
+            "clipboard only (no auto-typing)".to_string()
+        } else {
+            "unavailable (no injector or clipboard tool)".to_string()
+        }
+    } else {
+        selected.as_str().to_string()
+    };
+    println!("  {:<20} {}", "injector: selected", injector_status);
+    println!(
+        "  {:<20} ydotool={} (uinput={}), wtype={}, xdotool={}",
+        "injector: tools",
+        if probe.has_ydotool { "ok" } else { "no" },
+        if probe.uinput_writable { "rw" } else { "ro/missing" },
+        if probe.wtype_usable() { "ok" } else if probe.has_wtype { "unusable" } else { "no" },
+        if probe.xdotool_usable() { "ok" } else if probe.has_xdotool { "unusable" } else { "no" },
+    );
+
+    let sock = ipc::default_socket_path(cfg.daemon.socket_path.as_deref());
+    let sock_dir_mode = sock
+        .parent()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            format!("{:o}", m.permissions().mode() & 0o777)
+        })
+        .unwrap_or_else(|| "not created".to_string());
+    println!(
+        "  {:<20} {} (dir mode={sock_dir_mode})",
+        "daemon socket",
+        sock.display()
+    );
+
     println!("\nProfiles:");
     for (name, p) in &cfg.profiles {
         let marker = if name == &cfg.active_profile { "*" } else { " " };
@@ -656,8 +692,13 @@ fn run_doctor(cfg: &Config, cfg_path: &std::path::Path) -> Result<()> {
             },
             ProfileKind::OpenaiCompat => {
                 let url = p.base_url.as_deref().unwrap_or("<unset>");
+                let warn = if p.is_non_loopback_http() {
+                    " [warning: unencrypted http://]"
+                } else {
+                    ""
+                };
                 println!(
-                    "  {marker} {name:<10} remote  {url} ({})",
+                    "  {marker} {name:<10} remote  {url} ({}){warn}",
                     p.auth_summary()
                 );
             }
