@@ -1,6 +1,7 @@
 mod audio;
 mod backend;
 mod config;
+mod daemon;
 mod injector;
 mod ipc;
 mod server;
@@ -112,6 +113,55 @@ enum Commands {
     Config {
         #[command(subcommand)]
         action: ConfigAction,
+    },
+
+    /// Run the background dictation daemon (keeps models warm, listens on Unix socket)
+    Daemon {
+        /// Override Unix socket path
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+
+    /// Toggle dictation on/off via the running daemon
+    Toggle {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+
+    /// Start dictation via the running daemon (idempotent)
+    Start {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+
+    /// Stop dictation via the running daemon (idempotent)
+    Stop {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+
+    /// Query running daemon status
+    Status {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+
+        /// Emit JSON status snapshot (for Waybar/GNOME/scripts)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Switch the running daemon's active profile (runtime-only)
+    SwitchProfile {
+        name: String,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+
+    /// Set the running daemon's language for the next session (runtime-only)
+    SetLang {
+        lang: String,
+        #[arg(long)]
+        socket: Option<PathBuf>,
     },
 
     /// Inspect locally installed TinyASR models
@@ -269,9 +319,70 @@ fn main() -> Result<()> {
                 Ok(())
             }
         },
+        Some(Commands::Daemon { socket }) => {
+            let (name, _) = cfg.resolve_profile(cli.profile.as_deref())?;
+            let profile_name = name.to_string();
+            daemon::run_daemon(cfg, profile_name, socket.as_deref())
+        }
+        Some(Commands::Toggle { socket }) => {
+            let sock = ipc::default_socket_path(socket.as_deref().or(cfg.daemon.socket_path.as_deref()));
+            let resp = ipc::send_command(&sock, ipc::IpcCommand::Toggle)?;
+            print_ipc_response(&resp, false)
+        }
+        Some(Commands::Start { socket }) => {
+            let sock = ipc::default_socket_path(socket.as_deref().or(cfg.daemon.socket_path.as_deref()));
+            let resp = ipc::send_command(&sock, ipc::IpcCommand::Start)?;
+            print_ipc_response(&resp, false)
+        }
+        Some(Commands::Stop { socket }) => {
+            let sock = ipc::default_socket_path(socket.as_deref().or(cfg.daemon.socket_path.as_deref()));
+            let resp = ipc::send_command(&sock, ipc::IpcCommand::Stop)?;
+            print_ipc_response(&resp, false)
+        }
+        Some(Commands::Status { socket, json }) => {
+            let sock = ipc::default_socket_path(socket.as_deref().or(cfg.daemon.socket_path.as_deref()));
+            let resp = ipc::send_command(&sock, ipc::IpcCommand::Status)?;
+            print_ipc_response(&resp, json)
+        }
+        Some(Commands::SwitchProfile { name, socket }) => {
+            let sock = ipc::default_socket_path(socket.as_deref().or(cfg.daemon.socket_path.as_deref()));
+            let resp = ipc::send_command(&sock, ipc::IpcCommand::SwitchProfile { name })?;
+            print_ipc_response(&resp, false)
+        }
+        Some(Commands::SetLang { lang, socket }) => {
+            let sock = ipc::default_socket_path(socket.as_deref().or(cfg.daemon.socket_path.as_deref()));
+            let resp = ipc::send_command(&sock, ipc::IpcCommand::SetLang { lang })?;
+            print_ipc_response(&resp, false)
+        }
         Some(Commands::Models) => run_models(&cfg, cli.profile.as_deref()),
         Some(Commands::Doctor) => run_doctor(&cfg, &cfg_path),
     }
+}
+
+fn print_ipc_response(resp: &ipc::IpcResponse, json: bool) -> Result<()> {
+    if json {
+        if let Some(status) = &resp.status {
+            println!("{}", serde_json::to_string(status)?);
+        } else {
+            println!("{}", serde_json::to_string(resp)?);
+        }
+    } else if !resp.ok {
+        let msg = resp.error.as_deref().unwrap_or("daemon returned error");
+        bail!("{msg}");
+    } else if let Some(msg) = &resp.message {
+        println!("{msg}");
+    } else if let Some(status) = &resp.status {
+        let icon = if status.state.is_active() { "🎙️" } else { "🔇" };
+        println!(
+            "{icon} {} (profile={}, lang={}, injector={}, elapsed={:.1}s)",
+            status.state.as_str(),
+            status.profile,
+            status.lang,
+            status.injector,
+            status.elapsed_secs
+        );
+    }
+    Ok(())
 }
 
 fn maybe_copy(text: &str, backend: &str) {
