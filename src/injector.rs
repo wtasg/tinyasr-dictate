@@ -21,6 +21,7 @@ pub trait TextInjector: Send + Sync {
 pub struct EnvironmentProbe {
     pub has_ydotool: bool,
     pub uinput_writable: bool,
+    pub ydotoold_reachable: bool,
     pub has_wtype: bool,
     pub wayland_display: bool,
     pub is_gnome: bool,
@@ -29,12 +30,26 @@ pub struct EnvironmentProbe {
     pub has_clipboard: bool,
 }
 
+fn ydotoold_socket_exists() -> bool {
+    if let Ok(custom) = std::env::var("YDOTOOL_SOCKET")
+        && !custom.is_empty()
+        && Path::new(&custom).exists()
+    {
+        return true;
+    }
+    if let Some(rt) = dirs::runtime_dir()
+        && rt.join(".ydotool_socket").exists()
+    {
+        return true;
+    }
+    Path::new("/tmp/.ydotool_socket").exists()
+}
+
 impl EnvironmentProbe {
     pub fn detect() -> Self {
         let uinput_writable = Path::new("/dev/uinput").exists()
             && OpenOptions::new().write(true).open("/dev/uinput").is_ok();
-        let wayland_display = std::env::var("WAYLAND_DISPLAY")
-            .is_ok_and(|v| !v.is_empty());
+        let wayland_display = std::env::var("WAYLAND_DISPLAY").is_ok_and(|v| !v.is_empty());
         let is_gnome = std::env::var("XDG_CURRENT_DESKTOP")
             .is_ok_and(|v| v.to_ascii_lowercase().contains("gnome"));
         let has_x11_display = std::env::var("DISPLAY").is_ok_and(|v| !v.is_empty());
@@ -44,6 +59,7 @@ impl EnvironmentProbe {
         Self {
             has_ydotool: audio::which("ydotool"),
             uinput_writable,
+            ydotoold_reachable: ydotoold_socket_exists(),
             has_wtype: audio::which("wtype"),
             wayland_display,
             is_gnome,
@@ -54,7 +70,7 @@ impl EnvironmentProbe {
     }
 
     pub fn ydotool_usable(&self) -> bool {
-        self.has_ydotool && self.uinput_writable
+        self.has_ydotool && (self.ydotoold_reachable || self.uinput_writable)
     }
 
     pub fn wtype_usable(&self) -> bool {
@@ -108,6 +124,20 @@ impl InjectorKind {
     }
 }
 
+/// Safely compute the append-only delta between `committed` and `already_injected`
+/// without risking a UTF-8 char-boundary panic if `tinypar` reformats earlier text.
+pub fn commit_delta<'a>(committed: &'a str, already_injected: &str) -> &'a str {
+    if already_injected.is_empty() {
+        return committed;
+    }
+    if let Some(rest) = committed.strip_prefix(already_injected) {
+        return rest;
+    }
+    // If `committed` no longer starts with `already_injected` (e.g. `tinypar`
+    // inserted paragraph breaks into already-typed words), do not re-type or slice arbitrarily.
+    ""
+}
+
 /// Format a finalized commit chunk for append-only injection.
 pub fn format_commit_chunk(text: &str, trailing_space: bool) -> String {
     let trimmed = text.trim();
@@ -141,82 +171,51 @@ pub fn handle_replace_for_injection(policy: &ReplacePolicy, formatted: &str) -> 
 pub fn build_injector(cfg: &InjectionConfig, clipboard_backend: &str) -> Box<dyn TextInjector> {
     let probe = EnvironmentProbe::detect();
     match probe.select_backend(cfg) {
-        InjectorKind::Ydotool => Box::new(YdotoolInjector),
-        InjectorKind::Wtype => Box::new(WtypeInjector),
-        InjectorKind::Xdotool => Box::new(XdotoolInjector),
+        InjectorKind::Ydotool => Box::new(CommandInjector {
+            name: "ydotool",
+            bin: "ydotool",
+            prefix_args: &["type", "--key-delay", "0", "--"],
+        }),
+        InjectorKind::Wtype => Box::new(CommandInjector {
+            name: "wtype",
+            bin: "wtype",
+            prefix_args: &["--"],
+        }),
+        InjectorKind::Xdotool => Box::new(CommandInjector {
+            name: "xdotool",
+            bin: "xdotool",
+            prefix_args: &["type", "--clearmodifiers", "--delay", "0", "--"],
+        }),
         InjectorKind::ClipboardOnly => Box::new(ClipboardInjector {
             backend: clipboard_backend.to_string(),
         }),
     }
 }
 
-struct YdotoolInjector;
-
-impl TextInjector for YdotoolInjector {
-    fn name(&self) -> &'static str {
-        "ydotool"
-    }
-
-    fn inject(&self, text: &str) -> Result<()> {
-        if text.is_empty() {
-            return Ok(());
-        }
-        let status = Command::new("ydotool")
-            .args(["type", "--key-delay", "0", "--", text])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .status()
-            .context("failed to run ydotool")?;
-        if !status.success() {
-            bail!("ydotool type exited with {status}");
-        }
-        Ok(())
-    }
+struct CommandInjector {
+    name: &'static str,
+    bin: &'static str,
+    prefix_args: &'static [&'static str],
 }
 
-struct WtypeInjector;
-
-impl TextInjector for WtypeInjector {
+impl TextInjector for CommandInjector {
     fn name(&self) -> &'static str {
-        "wtype"
+        self.name
     }
 
     fn inject(&self, text: &str) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
-        let status = Command::new("wtype")
-            .args(["--", text])
+        let status = Command::new(self.bin)
+            .args(self.prefix_args)
+            .arg(text)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .status()
-            .context("failed to run wtype")?;
+            .with_context(|| format!("failed to run {}", self.bin))?;
         if !status.success() {
-            bail!("wtype exited with {status}");
-        }
-        Ok(())
-    }
-}
-
-struct XdotoolInjector;
-
-impl TextInjector for XdotoolInjector {
-    fn name(&self) -> &'static str {
-        "xdotool"
-    }
-
-    fn inject(&self, text: &str) -> Result<()> {
-        if text.is_empty() {
-            return Ok(());
-        }
-        let status = Command::new("xdotool")
-            .args(["type", "--clearmodifiers", "--delay", "0", "--", text])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .status()
-            .context("failed to run xdotool")?;
-        if !status.success() {
-            bail!("xdotool type exited with {status}");
+            bail!("{} exited with {status}", self.bin);
         }
         Ok(())
     }
@@ -252,10 +251,11 @@ mod tests {
     fn readiness_matrix_prefers_usable_backends() {
         let cfg = InjectionConfig::default();
 
-        // ydotool installed but /dev/uinput NOT writable -> skip to xdotool.
+        // ydotool installed but neither ydotoold nor writable /dev/uinput -> skip to xdotool.
         let p = EnvironmentProbe {
             has_ydotool: true,
             uinput_writable: false,
+            ydotoold_reachable: false,
             has_wtype: true,
             wayland_display: true,
             is_gnome: true,
@@ -265,9 +265,9 @@ mod tests {
         };
         assert_eq!(p.select_backend(&cfg), InjectorKind::Xdotool);
 
-        // ydotool usable -> wins.
+        // ydotoold reachable -> ydotool wins.
         let p2 = EnvironmentProbe {
-            uinput_writable: true,
+            ydotoold_reachable: true,
             ..p.clone()
         };
         assert_eq!(p2.select_backend(&cfg), InjectorKind::Ydotool);
@@ -289,6 +289,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(p4.select_backend(&cfg), InjectorKind::ClipboardOnly);
+    }
+
+    #[test]
+    fn commit_delta_handles_utf8_and_tinypar_reformat() {
+        assert_eq!(commit_delta("Hello", ""), "Hello");
+        assert_eq!(commit_delta("Hello world", "Hello"), " world");
+        assert_eq!(commit_delta("Привет мир", "Привет"), " мир");
+        // tinypar inserted paragraph breaks into already-typed text -> safe empty delta.
+        assert_eq!(commit_delta("Hello\n\nworld today", "Hello world"), "");
     }
 
     #[test]
