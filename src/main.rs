@@ -7,6 +7,7 @@ mod ipc;
 mod server;
 mod setup;
 mod text;
+mod vad_stream;
 
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
