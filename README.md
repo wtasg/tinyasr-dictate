@@ -1,82 +1,145 @@
 # TinyASR Dictate
 
-Local, offline dictation app for Ubuntu (Wayland & X11) powered by [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) (`libtinyasr.so` — INT4 quantized Zipformer + Silero VAD + `tinypar` paragraphing).
+Fast, single-binary Rust dictation tool supporting **local on-device** [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) models, **networked (LAN)** STT servers, and **internet (cloud)** OpenAI-compatible APIs (OpenAI, Groq, etc.).
 
-- **Zero Python package dependencies** — pure stdlib (`ctypes`, `tkinter`, `subprocess`).
-- **Fast on-device CPU inference** — ~220 ms model load, multi-threaded SIMD via Rust.
-- **Streaming + full-context second pass** — live partial words, punctuated final commits, and automatic paragraph formatting.
-- **Wayland & X11 ready** — records via `pw-record --raw` (or `arecord`), copies via `wl-copy` (or `xclip`/`xsel`).
+- **Pure Rust binary** — native `tinyasr` engine compiled in (zero `ctypes`, zero Python runtime, zero `libtinyasr.so` needed).
+- **Multi-backend profiles** — switch seamlessly between `local`, `lan`, `openai`, `groq`, or any custom OpenAI-compatible endpoint.
+- **Built-in LAN server** — `tinyasr-dictate serve` exposes `/health`, `/v1/models`, and `/v1/audio/transcriptions`.
+- **Fast WAV & streaming** — built-in 16 kHz mono WAV reader/writer (falls back to `ffmpeg` for other formats).
+- **Wayland & X11 ready** — records via `pw-record` (or `arecord`), copies via `wl-copy` (or `xclip`/`xsel`).
 
-## Prerequisites
+The original Python prototype and scripts are archived in [`prototype/`](prototype/).
 
-- Ubuntu / Linux with Python 3.10+ (and `python3-tk` for GUI mode)
-- Rust toolchain (`cargo`) to build `libtinyasr.so`
-- `git`, `gunzip`, and the Hugging Face CLI (`hf`)
-- Optional: `ffmpeg` (for transcribing audio files), `wl-clipboard` (Wayland) or `xclip` (X11)
-
-## Quick Start
+## Quick Install
 
 ```bash
-git clone https://github.com/<your-username>/tinyasr-dictate.git
+git clone https://github.com/wtasg/tinyasr-dictate.git
 cd tinyasr-dictate
-./setup.sh            # --dry-run (default): preview setup steps
-./setup.sh --execute  # download models, clone runtime, build libtinyasr.so
-./run.sh --execute    # launch the dictation app
+cargo install --path .
 ```
 
-`setup.sh` downloads the quantized `en-ru-uk` pack plus VAD/paragraph/LID models from Hugging Face into `models/`, shallow-clones `dkaraush/tinyasr` (without its bundled models) into `vendor/tinyasr`, and builds `libtinyasr.so`.
-
-To choose a different language pack during setup:
+Or use the helper script (defaults to `--dry-run`; pass `--execute` to install):
 
 ```bash
-MODEL=fr-de ./setup.sh --execute
+./install.sh --execute
 ```
 
-## Usage
+## Scripts
 
-Both `setup.sh` and `run.sh` default to `--dry-run`. Pass `--execute` to run them:
+All scripts in [`scripts/`](scripts/) default to `--dry-run`; pass `--execute` to run them:
 
 ```bash
-# GUI app (F9 or button to record/stop, auto-copies to clipboard)
-./run.sh --execute
-
-# Headless terminal dictation (press Enter to stop and copy)
-./run.sh --execute --cli
-
-# Transcribe any audio file via ffmpeg
-./run.sh --execute --file recording.mp3 --lang en
+./scripts/build.sh --execute             # build release binary (--debug for debug)
+./scripts/run.sh --execute               # launch tinyasr-dictate (-- <args>)
+./scripts/stop.sh --execute              # stop running tinyasr-dictate (--force for SIGKILL)
+./scripts/test.sh --execute --clippy     # run cargo test (and optional clippy)
 ```
 
-### CLI Options
+## Setup & First Run
 
-| Flag | Default | Description |
-| --- | --- | --- |
-| `--lang CODE` | `en` | Language code from the loaded model (`en-ru-uk.tzf` supports `en`, `ru`, `uk`). |
-| `--threads N` | `4` | CPU threads for inference. |
-| `--beam N` | `4` | Beam width for the full-context pass (`1` = fastest greedy). |
-| `--model PATH` | auto | Path to a specific `.tzf` model file in `models/`. |
-| `--cli` | off | Run in headless terminal mode. |
-| `--file PATH` | none | Transcribe an audio file and print the result to stdout. |
-
-## Adding Other Languages
-
-Download any additional pack from `TelegramMessenger/TinyASR` and decompress it into `models/`:
+Download the default `en-ru-uk` TinyASR model pack (plus Silero VAD, `tinypar`, and `tinylid`) and initialize `~/.config/tinyasr-dictate/config.toml`:
 
 ```bash
-hf download TelegramMessenger/TinyASR models/fr-de.tzf.gz --local-dir .
-gunzip -kf models/fr-de.tzf.gz
-./run.sh --model models/fr-de.tzf --lang fr
+tinyasr-dictate setup --dry-run   # preview downloads & config path
+tinyasr-dictate setup             # download & decompress models in Rust
+tinyasr-dictate doctor            # verify mic, clipboard, ffmpeg, models
 ```
 
-## Project Layout
+Then start dictating:
 
-- `dictate.py` — GUI, CLI, and file-transcription app.
-- `tinyasr_engine.py` — Zero-dependency Python `ctypes` wrapper around `libtinyasr.so`.
-- `setup.sh` — Downloads models from Hugging Face and builds `libtinyasr.so`.
-- `run.sh` — Launcher script (auto-detects `.venv` / `~/.venv` / system Python).
+```bash
+# Live microphone dictation (press Enter to stop & auto-copy)
+tinyasr-dictate
+
+# Use a specific profile (local, lan, openai, groq, or custom)
+tinyasr-dictate -p openai
+tinyasr-dictate -p groq
+tinyasr-dictate -p lan
+
+# Transcribe any audio file
+tinyasr-dictate transcribe recording.mp3 --lang en
+tinyasr-dictate transcribe recording.wav --json --copy
+```
+
+## Networked & Internet Models
+
+`tinyasr-dictate` works with both local-network STT servers and cloud APIs via OpenAI-compatible `/v1/audio/transcriptions`:
+
+```bash
+# Run a lightweight LAN transcription server backed by local TinyASR
+tinyasr-dictate serve --bind 0.0.0.0:8765
+
+# Point another machine at it
+tinyasr-dictate config add-remote office-lan --base-url http://192.168.1.50:8765/v1 --model tinyasr
+tinyasr-dictate -p office-lan
+
+# Use cloud APIs via environment variables
+export OPENAI_API_KEY="sk-..."
+tinyasr-dictate -p openai
+
+export GROQ_API_KEY="gsk_..."
+tinyasr-dictate -p groq
+```
+
+## Configuration
+
+Config lives at `~/.config/tinyasr-dictate/config.toml` (override with `--config` or `TINYASR_CONFIG`).
+
+```bash
+tinyasr-dictate config path
+tinyasr-dictate config init
+tinyasr-dictate config show
+tinyasr-dictate config use local
+```
+
+Example `config.toml`:
+
+```toml
+active_profile = "local"
+
+[audio]
+backend = "auto" # auto | pw-record | arecord
+sample_rate = 16000
+chunk_ms = 100
+
+[clipboard]
+backend = "auto" # auto | wl-copy | xclip | xsel | none
+auto_copy = true
+
+[server]
+bind = "127.0.0.1:8765"
+
+[profiles.local]
+kind = "local"
+lang = "en"
+pack = "en-ru-uk"
+threads = 4
+beam = 4
+low_cpu = false
+
+[profiles.lan]
+kind = "openai_compat"
+lang = "en"
+base_url = "http://127.0.0.1:8765/v1"
+model = "tinyasr"
+
+[profiles.openai]
+kind = "openai_compat"
+lang = "en"
+base_url = "https://api.openai.com/v1"
+model = "whisper-1"
+api_key_env = "OPENAI_API_KEY"
+
+[profiles.groq]
+kind = "openai_compat"
+lang = "en"
+base_url = "https://api.groq.com/openai/v1"
+model = "whisper-large-v3-turbo"
+api_key_env = "GROQ_API_KEY"
+```
 
 ## Credits & License
 
 - Models & runtime: [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) and [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr) (Apache-2.0).
 - Voice activity detection: [Silero VAD](https://github.com/snakers4/silero-vad) (MIT).
-- This repository is licensed under the [Apache License 2.0](LICENSE).
+- Licensed under the [Apache License 2.0](LICENSE).
