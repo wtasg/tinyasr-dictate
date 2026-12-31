@@ -13,10 +13,13 @@ use crate::audio;
 use crate::backend::TranscriptUpdate;
 use crate::backend::local::{LocalEngine, LocalSession};
 use crate::backend::remote;
-use crate::config::{Config, ProfileConfig, ProfileKind};
+use crate::config::{Config, InjectionMode, ProfileConfig, ProfileKind};
+use crate::history;
 use crate::injector::{self, TextInjector};
 use crate::ipc::{self, DaemonState, IpcCommand, IpcResponse, StatusSnapshot};
 use crate::text::format_inline;
+use crate::transform::{self, TransformResult};
+use crate::vad_stream::{OrderedResults, UtteranceChunker};
 
 #[derive(Debug, Clone, Copy)]
 enum AudioCue {
@@ -427,22 +430,61 @@ fn open_detected_session<'m>(
     Ok(session)
 }
 
+fn inject_with_transforms(
+    cfg: &Config,
+    injector: &Arc<Box<dyn TextInjector>>,
+    raw_delta: &str,
+    last_injected_chunk_len: &mut usize,
+) -> Result<()> {
+    match transform::apply_transforms(raw_delta, &cfg.transforms) {
+        TransformResult::UndoLast => {
+            if *last_injected_chunk_len > 0 {
+                injector.inject_backspaces(*last_injected_chunk_len)?;
+                *last_injected_chunk_len = 0;
+            }
+        }
+        TransformResult::Text(transformed) => {
+            let chunk = if transformed == "\n" || transformed == "\n\n" {
+                transformed
+            } else {
+                injector::format_commit_chunk(&transformed, cfg.injection.trailing_space)
+            };
+            if !chunk.is_empty() {
+                injector.inject(&chunk)?;
+                *last_injected_chunk_len = chunk.chars().count();
+            }
+        }
+    }
+    Ok(())
+}
+
 fn apply_transcript_update(
     shared: &Arc<Mutex<SharedState>>,
     cfg: &Config,
     injector: &Arc<Box<dyn TextInjector>>,
     update: TranscriptUpdate,
     injected_text: &mut String,
+    last_chunk_len: &mut usize,
     elapsed: f32,
 ) -> Result<()> {
     if !injector.is_clipboard_only() {
-        let delta = injector::commit_delta(&update.committed, injected_text);
-        if !delta.is_empty() {
-            let chunk = injector::format_commit_chunk(delta, cfg.injection.trailing_space);
-            if !chunk.is_empty() {
-                injector.inject(&chunk)?;
+        if cfg.injection.mode == InjectionMode::LiveRewrite {
+            let target = format_inline(&update.committed, &update.partial);
+            let (bs, append) = injector::compute_rewrite_diff(injected_text, &target);
+            if bs > 0 {
+                injector.inject_backspaces(bs)?;
             }
-            injected_text.push_str(delta);
+            if !append.is_empty() {
+                injector.inject(&append)?;
+            }
+            *injected_text = target;
+            *last_chunk_len = append.chars().count();
+        } else {
+            let delta = injector::commit_delta(&update.committed, injected_text);
+            if !delta.is_empty() {
+                inject_with_transforms(cfg, injector, delta, last_chunk_len)?;
+                injected_text.push_str(delta);
+            }
         }
     }
     let mut guard = shared.lock().unwrap();
@@ -473,6 +515,8 @@ fn run_local_worker(
     let onset_samples = (cfg.audio.sample_rate as usize * cfg.lid.onset_ms as usize) / 1000;
     let mut onset_buf: Vec<f32> = Vec::new();
     let mut injected_text = String::new();
+    let mut last_chunk_len = 0usize;
+    let started_at = Instant::now();
     let mut session = if auto_lang {
         None
     } else {
@@ -493,6 +537,7 @@ fn run_local_worker(
                         injector,
                         update,
                         &mut injected_text,
+                        &mut last_chunk_len,
                         elapsed,
                     )?;
                 }
@@ -505,7 +550,15 @@ fn run_local_worker(
         if let Some(s) = session.as_mut()
             && let Some(update) = s.push(samples)
         {
-            apply_transcript_update(shared, cfg, injector, update, &mut injected_text, elapsed)?;
+            apply_transcript_update(
+                shared,
+                cfg,
+                injector,
+                update,
+                &mut injected_text,
+                &mut last_chunk_len,
+                elapsed,
+            )?;
         }
         Ok(())
     })?;
@@ -529,13 +582,18 @@ fn run_local_worker(
         if !final_text.is_empty() {
             let _ = injector.inject(&final_text);
         }
+    } else if cfg.injection.mode == InjectionMode::LiveRewrite {
+        let (bs, append) = injector::compute_rewrite_diff(&injected_text, &final_text);
+        if bs > 0 {
+            injector.inject_backspaces(bs)?;
+        }
+        if !append.is_empty() {
+            injector.inject(&append)?;
+        }
     } else {
         let delta = injector::commit_delta(&final_text, &injected_text);
         if !delta.is_empty() {
-            let chunk = injector::format_commit_chunk(delta, cfg.injection.trailing_space);
-            if !chunk.is_empty() {
-                injector.inject(&chunk)?;
-            }
+            inject_with_transforms(cfg, injector, delta, &mut last_chunk_len)?;
         } else if final_text != injected_text
             && let Some(logged) =
                 injector::handle_replace_for_injection(&cfg.injection.replace_policy, &final_text)
@@ -545,8 +603,37 @@ fn run_local_worker(
     }
 
     let mut guard = shared.lock().unwrap();
-    guard.status.partial = final_text;
+    let effective_lang = guard
+        .status
+        .detected_lang
+        .clone()
+        .unwrap_or_else(|| profile.lang.clone());
+    let profile_name = guard.profile_name.clone();
+    guard.status.partial = final_text.clone();
+    drop(guard);
+
+    let _ = history::append_entry(
+        &cfg.history,
+        &profile_name,
+        &effective_lang,
+        started_at.elapsed().as_secs_f32(),
+        &final_text,
+    );
     Ok(())
+}
+
+fn upload_with_retry(profile: &ProfileConfig, pcm: &[f32], sample_rate: u32, retries: u32) -> Result<String> {
+    let mut attempt = 0;
+    loop {
+        match remote::transcribe_pcm(profile, pcm, sample_rate) {
+            Ok(text) => return Ok(text),
+            Err(e) if attempt < retries => {
+                attempt += 1;
+                eprintln!("remote upload retry {attempt}/{retries}: {e}");
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn run_remote_worker(
@@ -556,7 +643,130 @@ fn run_remote_worker(
     mic: &Arc<ActiveMic>,
     injector: &Arc<Box<dyn TextInjector>>,
 ) -> Result<()> {
+    let vad_path = cfg
+        .remote_streaming
+        .vad_path
+        .clone()
+        .unwrap_or_else(|| Config::default_models_dir().join("silero_vad.onnx"));
+    let vad_model = if cfg.remote_streaming.vad_chunking && vad_path.exists() {
+        std::fs::read(&vad_path)
+            .ok()
+            .and_then(|bytes| tinyasr::Vad::from_onnx(&bytes).ok())
+    } else {
+        None
+    };
+
+    if let Some(vad) = vad_model {
+        let mut vad_state = tinyasr::VadState::new();
+        let mut chunker = UtteranceChunker::new(
+            cfg.audio.sample_rate,
+            cfg.remote_streaming.preroll_ms,
+            cfg.remote_streaming.silence_ms,
+            cfg.remote_streaming.max_utterance_secs,
+        );
+        let mut vad_buf: Vec<f32> = Vec::new();
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, Result<String>)>();
+        let mut in_flight = 0usize;
+        let mut ordered = OrderedResults::new();
+        let mut collected = String::new();
+        let mut last_chunk_len = 0usize;
+        let started_at = Instant::now();
+        let retries = cfg.remote_streaming.max_retries;
+
+        let spawn_upload = |seq: u64, pcm: Vec<f32>, in_flight: &mut usize| {
+            *in_flight += 1;
+            let tx_c = tx.clone();
+            let p_c = profile.clone();
+            let sr = cfg.audio.sample_rate;
+            thread::spawn(move || {
+                let res = upload_with_retry(&p_c, &pcm, sr, retries);
+                let _ = tx_c.send((seq, res));
+            });
+        };
+
+        stream_mic(shared, cfg, mic, |samples, elapsed| {
+            vad_buf.extend_from_slice(samples);
+            while vad_buf.len() >= 512 {
+                let frame: Vec<f32> = vad_buf.drain(..512).collect();
+                let is_speech = vad.chunk(&mut vad_state, &frame) >= 0.5;
+                if let Some((seq, pcm)) = chunker.push(&frame, is_speech) {
+                    spawn_upload(seq, pcm, &mut in_flight);
+                }
+            }
+            while let Ok((seq, res)) = rx.try_recv() {
+                in_flight = in_flight.saturating_sub(1);
+                if let Ok(text) = res {
+                    for ready in ordered.insert(seq, text) {
+                        if !ready.trim().is_empty() {
+                            if !collected.is_empty() {
+                                collected.push(' ');
+                            }
+                            collected.push_str(ready.trim());
+                            if !injector.is_clipboard_only() {
+                                let _ = inject_with_transforms(cfg, injector, &ready, &mut last_chunk_len);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut guard = shared.lock().unwrap();
+            guard.status.elapsed_secs = elapsed;
+            guard.status.queue_depth = in_flight;
+            guard.status.partial = collected.clone();
+            Ok(())
+        })?;
+
+        if let Some((seq, pcm)) = chunker.flush() {
+            spawn_upload(seq, pcm, &mut in_flight);
+        }
+        {
+            let mut guard = shared.lock().unwrap();
+            guard.status.queue_depth = in_flight;
+            guard.transition(DaemonState::Uploading);
+        }
+        drop(tx);
+        while in_flight > 0 {
+            if let Ok((seq, res)) = rx.recv() {
+                in_flight = in_flight.saturating_sub(1);
+                if let Ok(text) = res {
+                    for ready in ordered.insert(seq, text) {
+                        if !ready.trim().is_empty() {
+                            if !collected.is_empty() {
+                                collected.push(' ');
+                            }
+                            collected.push_str(ready.trim());
+                            if !injector.is_clipboard_only() {
+                                let _ = inject_with_transforms(cfg, injector, &ready, &mut last_chunk_len);
+                            }
+                        }
+                    }
+                }
+                let mut guard = shared.lock().unwrap();
+                guard.status.queue_depth = in_flight;
+            } else {
+                break;
+            }
+        }
+        if injector.is_clipboard_only() && !collected.is_empty() {
+            let _ = injector.inject(&collected);
+        }
+        let mut guard = shared.lock().unwrap();
+        guard.status.queue_depth = 0;
+        guard.status.partial = collected.clone();
+        let pname = guard.profile_name.clone();
+        drop(guard);
+        let _ = history::append_entry(
+            &cfg.history,
+            &pname,
+            &profile.lang,
+            started_at.elapsed().as_secs_f32(),
+            &collected,
+        );
+        return Ok(());
+    }
+
     let mut all_samples: Vec<f32> = Vec::new();
+    let started_at = Instant::now();
     stream_mic(shared, cfg, mic, |samples, elapsed| {
         all_samples.extend_from_slice(samples);
         let mut guard = shared.lock().unwrap();
@@ -572,14 +782,28 @@ fn run_remote_worker(
         let mut guard = shared.lock().unwrap();
         guard.transition(DaemonState::Uploading);
     }
-    let text = remote::transcribe_pcm(profile, &all_samples, cfg.audio.sample_rate)?;
-    let chunk = injector::format_commit_chunk(&text, cfg.injection.trailing_space);
-    if !chunk.is_empty() {
-        injector.inject(&chunk)?;
+    let text = upload_with_retry(
+        profile,
+        &all_samples,
+        cfg.audio.sample_rate,
+        cfg.remote_streaming.max_retries,
+    )?;
+    let mut last_chunk_len = 0usize;
+    if !text.is_empty() {
+        inject_with_transforms(cfg, injector, &text, &mut last_chunk_len)?;
     }
 
     let mut guard = shared.lock().unwrap();
-    guard.status.partial = text;
+    let pname = guard.profile_name.clone();
+    guard.status.partial = text.clone();
+    drop(guard);
+    let _ = history::append_entry(
+        &cfg.history,
+        &pname,
+        &profile.lang,
+        started_at.elapsed().as_secs_f32(),
+        &text,
+    );
     Ok(())
 }
 

@@ -2,11 +2,13 @@ mod audio;
 mod backend;
 mod config;
 mod daemon;
+mod history;
 mod injector;
 mod ipc;
 mod server;
 mod setup;
 mod text;
+mod transform;
 mod vad_stream;
 
 use std::io::{self, BufRead, Read, Write};
@@ -165,11 +167,30 @@ enum Commands {
         socket: Option<PathBuf>,
     },
 
+    /// Manage opt-in local transcript history
+    History {
+        #[command(subcommand)]
+        action: HistoryAction,
+    },
+
     /// Inspect locally installed TinyASR models
     Models,
 
     /// Check system readiness (models, audio capture, clipboard, ffmpeg)
     Doctor,
+}
+
+#[derive(Subcommand)]
+enum HistoryAction {
+    /// List recorded history entries
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Copy a history entry by id to the clipboard
+    Copy { id: u64 },
+    /// Delete all recorded history entries
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -349,6 +370,45 @@ fn main() -> Result<()> {
             ipc::IpcCommand::SetLang { lang },
             false,
         ),
+        Some(Commands::History { action }) => {
+            let path = history::default_history_path(cfg.history.path.as_deref());
+            match action {
+                HistoryAction::List { limit } => {
+                    let entries = history::read_entries(&path)?;
+                    if entries.is_empty() {
+                        println!(
+                            "No history entries at {} (history.enabled={})",
+                            path.display(),
+                            cfg.history.enabled
+                        );
+                    } else {
+                        let start = entries.len().saturating_sub(limit);
+                        for e in &entries[start..] {
+                            println!(
+                                "#{:<4} [{}/{} {:.1}s] {}",
+                                e.id, e.profile, e.lang, e.duration_secs, e.text
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                HistoryAction::Copy { id } => {
+                    let entries = history::read_entries(&path)?;
+                    let entry = entries
+                        .into_iter()
+                        .find(|e| e.id == id)
+                        .with_context(|| format!("history entry #{id} not found"))?;
+                    let msg = audio::copy_to_clipboard(&entry.text, &cfg.clipboard.backend)?;
+                    println!("{msg}");
+                    Ok(())
+                }
+                HistoryAction::Clear => {
+                    history::clear_history(&path)?;
+                    println!("Cleared history at {}", path.display());
+                    Ok(())
+                }
+            }
+        }
         Some(Commands::Models) => run_models(&cfg, cli.profile.as_deref()),
         Some(Commands::Doctor) => run_doctor(&cfg, &cfg_path),
     }
@@ -668,6 +728,33 @@ fn run_doctor(cfg: &Config, cfg_path: &std::path::Path) -> Result<()> {
         if probe.wtype_usable() { "ok" } else if probe.has_wtype { "unusable" } else { "no" },
         if probe.xdotool_usable() { "ok" } else if probe.has_xdotool { "unusable" } else { "no" },
     );
+
+    let vad_path = cfg
+        .remote_streaming
+        .vad_path
+        .clone()
+        .unwrap_or_else(|| Config::default_models_dir().join("silero_vad.onnx"));
+    println!(
+        "  {:<20} {}",
+        "remote VAD",
+        if vad_path.exists() {
+            format!("ok ({})", vad_path.display())
+        } else {
+            "missing (run `tinyasr-dictate setup` for VAD-chunked remote streaming)".to_string()
+        }
+    );
+    if cfg.hotkey.mode == config::HotkeyMode::Evdev {
+        let dev_input = std::path::Path::new("/dev/input").is_dir();
+        println!(
+            "  {:<20} {}",
+            "hotkey: evdev",
+            if dev_input {
+                "opt-in (/dev/input present; ensure user is in `input` group)"
+            } else {
+                "unavailable (/dev/input not found)"
+            }
+        );
+    }
 
     let sock = ipc::default_socket_path(cfg.daemon.socket_path.as_deref());
     let sock_dir_mode = sock
