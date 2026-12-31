@@ -69,6 +69,15 @@ tinyasr-dictate set-lang ru    # applies to next session (runtime-only)
 
 > **Note on `tinypar` `Replace` in `commit` mode:** In live daemon mode, words are typed append-only as each sentence commits. When `tinypar` emits a final `Replace(formatted)` event on finish, it is never re-typed over already-injected text (`replace_policy = "ignore"` by default, or `"log_only"` to print the reformatted text to stderr).
 
+### Optional Feature Flags & Power-User Config
+
+- **Status / Tray watcher (`--features tray`):** `tinyasr-dictate tray` streams Waybar-compatible JSON status lines from the daemon Unix socket. (On GNOME, install the AppIndicator extension to show tray icons.)
+- **Live HUD pill (`--features hud`):** `tinyasr-dictate hud` renders a minimal live ANSI status + partial-transcript pill (note: GNOME/Mutter does not implement `wlr-layer-shell`).
+- **History (opt-in, off by default):** enable `[history] enabled = true` to log transcripts to `~/.local/share/tinyasr-dictate/history.jsonl` and manage them with `tinyasr-dictate history {list,copy,clear}`.
+- **Voice commands & replacements (opt-in):** enable `[transforms] enabled = true, voice_commands = true` for `"new line"`, `"new paragraph"`, `"scratch that"`, and ordered literal `replacements`.
+- **VAD-chunked remote streaming:** enabled by default (`[remote_streaming] vad_chunking = true`) when `silero_vad.onnx` is available; utterances are uploaded asynchronously and injected strictly in sequence order.
+- **Push-to-talk (`[hotkey] mode = "evdev"`):** strictly opt-in; requires adding your user to the `input` group (which grants read access to `/dev/input/event*`). Desktop shortcuts calling `tinyasr-dictate toggle` (`mode = "ipc"`) remain the zero-privilege default.
+
 ## Setup & First Run
 
 Download the default `en-ru-uk` TinyASR model pack (plus Silero VAD, `tinypar`, and `tinylid`) and initialize `~/.config/tinyasr-dictate/config.toml`:

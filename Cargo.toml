@@ -10,6 +10,11 @@ repository = "https://github.com/wtasg/tinyasr-dictate"
 name = "tinyasr-dictate"
 path = "src/main.rs"
 
+[features]
+default = []
+tray = []
+hud = []
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }

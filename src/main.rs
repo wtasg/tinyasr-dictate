@@ -3,12 +3,16 @@ mod backend;
 mod config;
 mod daemon;
 mod history;
+#[cfg(feature = "hud")]
+mod hud;
 mod injector;
 mod ipc;
 mod server;
 mod setup;
 mod text;
 mod transform;
+#[cfg(feature = "tray")]
+mod tray;
 mod vad_stream;
 
 use std::io::{self, BufRead, Read, Write};
@@ -171,6 +175,24 @@ enum Commands {
     History {
         #[command(subcommand)]
         action: HistoryAction,
+    },
+
+    /// Stream Waybar/tray JSON status events (build with --features tray)
+    #[cfg(feature = "tray")]
+    Tray {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long, default_value_t = 250)]
+        interval_ms: u64,
+    },
+
+    /// Display a live status/partial-transcript pill HUD (build with --features hud)
+    #[cfg(feature = "hud")]
+    Hud {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long, default_value_t = 200)]
+        interval_ms: u64,
     },
 
     /// Inspect locally installed TinyASR models
@@ -408,6 +430,16 @@ fn main() -> Result<()> {
                     Ok(())
                 }
             }
+        }
+        #[cfg(feature = "tray")]
+        Some(Commands::Tray { socket, interval_ms }) => {
+            let sock = ipc::default_socket_path(socket.as_deref().or(cfg.daemon.socket_path.as_deref()));
+            tray::run_tray_watcher(&sock, interval_ms)
+        }
+        #[cfg(feature = "hud")]
+        Some(Commands::Hud { socket, interval_ms }) => {
+            let sock = ipc::default_socket_path(socket.as_deref().or(cfg.daemon.socket_path.as_deref()));
+            hud::run_hud(&sock, interval_ms)
         }
         Some(Commands::Models) => run_models(&cfg, cli.profile.as_deref()),
         Some(Commands::Doctor) => run_doctor(&cfg, &cfg_path),
