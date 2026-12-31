@@ -355,7 +355,6 @@ fn run_local_worker(
         }
     };
 
-    let mut session = engine.new_session(&profile.lang, profile.beam, profile.low_cpu)?;
     let (mut child, _backend) = audio::start_mic(&cfg.audio.backend, cfg.audio.sample_rate)?;
     let mut stdout = child.stdout.take().context("failed to open mic stdout pipe")?;
     mic.set_child(child);
@@ -365,6 +364,17 @@ fn run_local_worker(
         guard.transition(DaemonState::Listening);
     }
     play_cue(cfg.daemon.audio_cues, "start");
+
+    let auto_lang = profile.lang == "auto" && engine.lid_loaded;
+    let onset_samples = (cfg.audio.sample_rate as usize * cfg.lid.onset_ms as usize) / 1000;
+    let mut onset_buf: Vec<f32> = Vec::new();
+    let mut session = if auto_lang {
+        None
+    } else {
+        let mut s = engine.new_session(&profile.lang, profile.beam, profile.low_cpu)?;
+        s.set_context_phrases(&cfg.hotwords.phrases, cfg.hotwords.score);
+        Some(s)
+    };
 
     let start = Instant::now();
     let chunk_samples = (cfg.audio.sample_rate as usize * cfg.audio.chunk_ms as usize) / 1000;
@@ -389,7 +399,40 @@ fn run_local_worker(
         let samples = audio::bytes_to_f32le(&remainder[..aligned]);
         remainder.drain(..aligned);
 
-        if let Some(update) = session.push(&samples) {
+        if session.is_none() {
+            onset_buf.extend_from_slice(&samples);
+            if onset_buf.len() >= onset_samples {
+                let (detected, _prob) =
+                    engine.detect_language_with_confidence(&onset_buf, cfg.lid.min_confidence);
+                {
+                    let mut guard = shared.lock().unwrap();
+                    guard.status.detected_lang = Some(detected.clone());
+                }
+                let mut s = engine.new_session(&detected, profile.beam, profile.low_cpu)?;
+                s.set_context_phrases(&cfg.hotwords.phrases, cfg.hotwords.score);
+                if let Some(update) = s.push(&onset_buf) {
+                    if !injector.is_clipboard_only() && update.committed.len() > injected_len {
+                        let delta = &update.committed[injected_len..];
+                        let chunk =
+                            injector::format_commit_chunk(delta, cfg.injection.trailing_space);
+                        if !chunk.is_empty() {
+                            injector.inject(&chunk)?;
+                        }
+                        injected_len = update.committed.len();
+                    }
+                    let mut guard = shared.lock().unwrap();
+                    guard.status.elapsed_secs = start.elapsed().as_secs_f32();
+                    guard.status.partial = format_inline(&update.committed, &update.partial);
+                }
+                onset_buf.clear();
+                session = Some(s);
+            }
+            continue;
+        }
+
+        if let Some(s) = session.as_mut()
+            && let Some(update) = s.push(&samples)
+        {
             if !injector.is_clipboard_only() && update.committed.len() > injected_len {
                 let delta = &update.committed[injected_len..];
                 let chunk = injector::format_commit_chunk(delta, cfg.injection.trailing_space);
@@ -410,7 +453,21 @@ fn run_local_worker(
         guard.transition(DaemonState::Finalizing);
     }
 
-    let final_text = session.finish();
+    let final_text = if let Some(mut s) = session {
+        s.finish()
+    } else if !onset_buf.is_empty() {
+        let (detected, _) =
+            engine.detect_language_with_confidence(&onset_buf, cfg.lid.min_confidence);
+        let mut guard = shared.lock().unwrap();
+        guard.status.detected_lang = Some(detected.clone());
+        drop(guard);
+        let mut s = engine.new_session(&detected, profile.beam, profile.low_cpu)?;
+        s.set_context_phrases(&cfg.hotwords.phrases, cfg.hotwords.score);
+        s.push(&onset_buf);
+        s.finish()
+    } else {
+        String::new()
+    };
     if injector.is_clipboard_only() {
         if !final_text.is_empty() {
             let _ = injector.inject(&final_text);
