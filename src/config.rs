@@ -13,6 +13,22 @@ pub const DEFAULT_BEAM: usize = 4;
 pub const DEFAULT_LANG: &str = "en";
 pub const DEFAULT_SERVER_BIND: &str = "127.0.0.1:8765";
 
+fn resolve_secret(direct: Option<&str>, env_name: Option<&str>) -> Option<String> {
+    if let Some(key) = direct
+        && !key.is_empty()
+    {
+        return Some(key.to_string());
+    }
+    if let Some(var) = env_name
+        && !var.is_empty()
+        && let Ok(val) = std::env::var(var)
+        && !val.is_empty()
+    {
+        return Some(val);
+    }
+    None
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_active_profile")]
@@ -139,20 +155,74 @@ pub struct ProfileConfig {
 }
 
 impl ProfileConfig {
+    pub fn local(pack: &str, lang: &str) -> Self {
+        Self {
+            kind: ProfileKind::Local,
+            lang: lang.to_string(),
+            model_dir: None,
+            model_path: None,
+            vad_path: None,
+            para_path: None,
+            lid_path: None,
+            pack: Some(pack.to_string()),
+            threads: DEFAULT_THREADS,
+            beam: DEFAULT_BEAM,
+            low_cpu: false,
+            base_url: None,
+            model: None,
+            api_key: None,
+            api_key_env: None,
+            timeout_secs: 60,
+            prompt: None,
+            response_format: None,
+        }
+    }
+
+    pub fn remote(base_url: &str, model: &str, lang: &str, api_key_env: Option<&str>) -> Self {
+        Self {
+            kind: ProfileKind::OpenaiCompat,
+            lang: lang.to_string(),
+            model_dir: None,
+            model_path: None,
+            vad_path: None,
+            para_path: None,
+            lid_path: None,
+            pack: None,
+            threads: DEFAULT_THREADS,
+            beam: DEFAULT_BEAM,
+            low_cpu: false,
+            base_url: Some(base_url.to_string()),
+            model: Some(model.to_string()),
+            api_key: None,
+            api_key_env: api_key_env.map(ToOwned::to_owned),
+            timeout_secs: 60,
+            prompt: None,
+            response_format: Some("json".to_string()),
+        }
+    }
+
+    pub fn model_dir_or_default(&self) -> PathBuf {
+        self.model_dir
+            .clone()
+            .unwrap_or_else(Config::default_models_dir)
+    }
+
     pub fn resolve_api_key(&self) -> Option<String> {
-        if let Some(key) = self.api_key.as_deref()
-            && !key.is_empty()
-        {
-            return Some(key.to_string());
+        resolve_secret(self.api_key.as_deref(), self.api_key_env.as_deref())
+    }
+
+    pub fn auth_summary(&self) -> &'static str {
+        if self.resolve_api_key().is_some() {
+            "key=set"
+        } else if self.api_key_env.as_deref().is_some_and(|e| !e.is_empty()) {
+            "key=env_unset"
+        } else {
+            "key=none"
         }
-        if let Some(env_name) = self.api_key_env.as_deref()
-            && !env_name.is_empty()
-            && let Ok(val) = std::env::var(env_name)
-            && !val.is_empty()
-        {
-            return Some(val);
-        }
-        None
+    }
+
+    pub fn response_format_or_default(&self) -> &str {
+        self.response_format.as_deref().unwrap_or("json")
     }
 
     pub fn transcription_url(&self) -> Result<String> {
@@ -211,95 +281,29 @@ fn default_profiles() -> BTreeMap<String, ProfileConfig> {
     let mut map = BTreeMap::new();
     map.insert(
         "local".to_string(),
-        ProfileConfig {
-            kind: ProfileKind::Local,
-            lang: DEFAULT_LANG.to_string(),
-            model_dir: None,
-            model_path: None,
-            vad_path: None,
-            para_path: None,
-            lid_path: None,
-            pack: Some(DEFAULT_MODEL_PACK.to_string()),
-            threads: DEFAULT_THREADS,
-            beam: DEFAULT_BEAM,
-            low_cpu: false,
-            base_url: None,
-            model: None,
-            api_key: None,
-            api_key_env: None,
-            timeout_secs: 60,
-            prompt: None,
-            response_format: None,
-        },
+        ProfileConfig::local(DEFAULT_MODEL_PACK, DEFAULT_LANG),
     );
     map.insert(
         "lan".to_string(),
-        ProfileConfig {
-            kind: ProfileKind::OpenaiCompat,
-            lang: DEFAULT_LANG.to_string(),
-            model_dir: None,
-            model_path: None,
-            vad_path: None,
-            para_path: None,
-            lid_path: None,
-            pack: None,
-            threads: DEFAULT_THREADS,
-            beam: DEFAULT_BEAM,
-            low_cpu: false,
-            base_url: Some("http://127.0.0.1:8765/v1".to_string()),
-            model: Some("tinyasr".to_string()),
-            api_key: None,
-            api_key_env: None,
-            timeout_secs: 60,
-            prompt: None,
-            response_format: Some("json".to_string()),
-        },
+        ProfileConfig::remote("http://127.0.0.1:8765/v1", "tinyasr", DEFAULT_LANG, None),
     );
     map.insert(
         "openai".to_string(),
-        ProfileConfig {
-            kind: ProfileKind::OpenaiCompat,
-            lang: DEFAULT_LANG.to_string(),
-            model_dir: None,
-            model_path: None,
-            vad_path: None,
-            para_path: None,
-            lid_path: None,
-            pack: None,
-            threads: DEFAULT_THREADS,
-            beam: DEFAULT_BEAM,
-            low_cpu: false,
-            base_url: Some("https://api.openai.com/v1".to_string()),
-            model: Some("whisper-1".to_string()),
-            api_key: None,
-            api_key_env: Some("OPENAI_API_KEY".to_string()),
-            timeout_secs: 60,
-            prompt: None,
-            response_format: Some("json".to_string()),
-        },
+        ProfileConfig::remote(
+            "https://api.openai.com/v1",
+            "whisper-1",
+            DEFAULT_LANG,
+            Some("OPENAI_API_KEY"),
+        ),
     );
     map.insert(
         "groq".to_string(),
-        ProfileConfig {
-            kind: ProfileKind::OpenaiCompat,
-            lang: DEFAULT_LANG.to_string(),
-            model_dir: None,
-            model_path: None,
-            vad_path: None,
-            para_path: None,
-            lid_path: None,
-            pack: None,
-            threads: DEFAULT_THREADS,
-            beam: DEFAULT_BEAM,
-            low_cpu: false,
-            base_url: Some("https://api.groq.com/openai/v1".to_string()),
-            model: Some("whisper-large-v3-turbo".to_string()),
-            api_key: None,
-            api_key_env: Some("GROQ_API_KEY".to_string()),
-            timeout_secs: 60,
-            prompt: None,
-            response_format: Some("json".to_string()),
-        },
+        ProfileConfig::remote(
+            "https://api.groq.com/openai/v1",
+            "whisper-large-v3-turbo",
+            DEFAULT_LANG,
+            Some("GROQ_API_KEY"),
+        ),
     );
     map
 }
@@ -382,19 +386,10 @@ impl Config {
     }
 
     pub fn resolve_server_api_key(&self) -> Option<String> {
-        if let Some(key) = self.server.api_key.as_deref()
-            && !key.is_empty()
-        {
-            return Some(key.to_string());
-        }
-        if let Some(env_name) = self.server.api_key_env.as_deref()
-            && !env_name.is_empty()
-            && let Ok(val) = std::env::var(env_name)
-            && !val.is_empty()
-        {
-            return Some(val);
-        }
-        None
+        resolve_secret(
+            self.server.api_key.as_deref(),
+            self.server.api_key_env.as_deref(),
+        )
     }
 }
 
@@ -412,6 +407,24 @@ mod tests {
         assert!(parsed.profiles.contains_key("lan"));
         assert!(parsed.profiles.contains_key("openai"));
         assert!(parsed.profiles.contains_key("groq"));
+    }
+
+    #[test]
+    fn partial_toml_fills_defaults() {
+        let raw = r#"
+active_profile = "custom"
+[profiles.custom]
+kind = "openai_compat"
+base_url = "http://10.0.0.2:8765/v1"
+"#;
+        let parsed: Config = toml::from_str(raw).unwrap();
+        assert_eq!(parsed.active_profile, "custom");
+        assert_eq!(parsed.audio.sample_rate, DEFAULT_SAMPLE_RATE);
+        assert!(parsed.clipboard.auto_copy);
+        let p = &parsed.profiles["custom"];
+        assert_eq!(p.lang, DEFAULT_LANG);
+        assert_eq!(p.timeout_secs, 60);
+        assert_eq!(p.auth_summary(), "key=none");
     }
 
     #[test]
@@ -440,5 +453,14 @@ mod tests {
         let err = cfg.resolve_profile(Some("nonexistent")).unwrap_err();
         assert!(err.to_string().contains("nonexistent"));
         assert!(err.to_string().contains("local"));
+    }
+
+    #[test]
+    fn resolve_secret_prefers_direct_over_env() {
+        assert_eq!(
+            resolve_secret(Some("direct-key"), Some("PATH")),
+            Some("direct-key".to_string())
+        );
+        assert!(resolve_secret(Some(""), Some("TINYASR_DEFINITELY_UNSET_VAR")).is_none());
     }
 }

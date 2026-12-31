@@ -3,10 +3,12 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use tinyasr::lid;
 use tinyasr::{Event, Models, Options, Session, Transcription, Word};
 
 use crate::audio;
-use crate::config::{Config, ProfileConfig};
+use crate::backend::TranscriptUpdate;
+use crate::config::ProfileConfig;
 use crate::text::join_words;
 
 /// Resolved file paths for a local TinyASR model bundle.
@@ -15,14 +17,12 @@ pub struct LocalModelPaths {
     pub asr: PathBuf,
     pub vad: PathBuf,
     pub para: Option<PathBuf>,
+    pub lid: Option<PathBuf>,
 }
 
 impl LocalModelPaths {
     pub fn resolve(profile: &ProfileConfig) -> Result<Self> {
-        let dir = profile
-            .model_dir
-            .clone()
-            .unwrap_or_else(Config::default_models_dir);
+        let dir = profile.model_dir_or_default();
 
         let asr = if let Some(p) = &profile.model_path {
             p.clone()
@@ -59,8 +59,17 @@ impl LocalModelPaths {
             let c = dir.join("tinypar.tpar");
             c.exists().then_some(c)
         });
+        let lid = profile.lid_path.clone().or_else(|| {
+            let c = dir.join("tinylid.bin");
+            c.exists().then_some(c)
+        });
 
-        Ok(Self { asr, vad, para })
+        Ok(Self {
+            asr,
+            vad,
+            para,
+            lid,
+        })
     }
 }
 
@@ -91,8 +100,10 @@ fn find_first_tzf(dir: &Path) -> Result<PathBuf> {
 /// Loaded native Rust TinyASR engine.
 pub struct LocalEngine {
     pub models: Models,
+    pub lid: Option<lid::Model>,
     pub paths: LocalModelPaths,
     pub para_loaded: bool,
+    pub lid_loaded: bool,
     pub load_ms: u128,
 }
 
@@ -117,10 +128,29 @@ impl LocalEngine {
             para_loaded = true;
         }
 
+        let mut lid_model = None;
+        let mut lid_loaded = false;
+        if let Some(lid_path) = &paths.lid
+            && lid_path.exists()
+        {
+            let mut m = lid::Model::from_file(lid_path)
+                .map_err(|e| anyhow::anyhow!("failed to load tinylid model: {e}"))?;
+            if let Ok(vad_bytes) = fs::read(&paths.vad) {
+                let _ = m.set_vad(&vad_bytes);
+            }
+            if profile.threads > 1 {
+                m.set_threads(profile.threads);
+            }
+            lid_model = Some(m);
+            lid_loaded = true;
+        }
+
         Ok(Self {
             models,
+            lid: lid_model,
             paths,
             para_loaded,
+            lid_loaded,
             load_ms: t0.elapsed().as_millis(),
         })
     }
@@ -133,9 +163,28 @@ impl LocalEngine {
             .collect()
     }
 
+    /// Detect the spoken language among this model's supported languages using `tinylid`.
+    /// Falls back to the first model language if `tinylid` is unavailable or unsure.
+    pub fn detect_language(&self, samples: &[f32]) -> String {
+        let langs = self.models.langs();
+        if let Some(lid_model) = &self.lid
+            && !samples.is_empty()
+            && let Some((detected, _prob)) = lid_model.detect(samples, &langs)
+        {
+            return detected;
+        }
+        langs.first().copied().unwrap_or("en").to_string()
+    }
+
     /// Transcribe 16 kHz mono f32 PCM samples using full-context decoding.
+    /// Pass `lang = "auto"` to select the language via `tinylid` when available.
     pub fn transcribe_pcm(&self, samples: &[f32], lang: &str, beam: usize) -> Result<String> {
-        let mut tx = Transcription::new(&self.models, lang, beam)
+        let resolved_lang = if lang == "auto" {
+            self.detect_language(samples)
+        } else {
+            lang.to_string()
+        };
+        let mut tx = Transcription::new(&self.models, &resolved_lang, beam)
             .map_err(|e| anyhow::anyhow!("failed to start transcription: {e}"))?;
 
         let chunk = 16_000 * 10;
@@ -160,12 +209,18 @@ impl LocalEngine {
     }
 
     /// Start a live streaming dictation session.
+    /// If `lang == "auto"`, falls back to the model's first language (live sessions use one fixed language).
     pub fn new_session(
         &self,
         lang: &str,
         beam: usize,
         low_cpu: bool,
     ) -> Result<LocalSession<'_>> {
+        let resolved_lang = if lang == "auto" {
+            self.models.langs().first().copied().unwrap_or("en")
+        } else {
+            lang
+        };
         let start = Instant::now();
         let opts = Options {
             clock: Some(Box::new(move || start.elapsed().as_secs_f64())),
@@ -173,8 +228,9 @@ impl LocalEngine {
             low_cpu,
             ..Default::default()
         };
-        let session = Session::new(&self.models, lang, opts)
-            .map_err(|e| anyhow::anyhow!("failed to start session for lang='{lang}': {e}"))?;
+        let session = Session::new(&self.models, resolved_lang, opts).map_err(|e| {
+            anyhow::anyhow!("failed to start session for lang='{resolved_lang}': {e}")
+        })?;
         Ok(LocalSession {
             session,
             committed: Vec::new(),
@@ -190,7 +246,7 @@ pub struct LocalSession<'m> {
 }
 
 impl<'m> LocalSession<'m> {
-    pub fn push(&mut self, samples: &[f32]) -> Option<(String, String)> {
+    pub fn push(&mut self, samples: &[f32]) -> Option<TranscriptUpdate> {
         let events = self.session.push(samples);
         self.apply_events(events)
     }
@@ -201,7 +257,7 @@ impl<'m> LocalSession<'m> {
         join_words(&self.committed).trim().to_string()
     }
 
-    fn apply_events(&mut self, events: Vec<Event>) -> Option<(String, String)> {
+    fn apply_events(&mut self, events: Vec<Event>) -> Option<TranscriptUpdate> {
         let mut changed = false;
         for ev in events {
             match ev {
@@ -224,10 +280,9 @@ impl<'m> LocalSession<'m> {
                 Event::Eou { .. } => {}
             }
         }
-        if changed {
-            Some((join_words(&self.committed), join_words(&self.partial)))
-        } else {
-            None
-        }
+        changed.then(|| TranscriptUpdate {
+            committed: join_words(&self.committed),
+            partial: join_words(&self.partial),
+        })
     }
 }

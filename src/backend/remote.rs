@@ -34,8 +34,7 @@ pub fn build_multipart_body(
     {
         push_field("prompt", prompt);
     }
-    let fmt = profile.response_format.as_deref().unwrap_or("json");
-    push_field("response_format", fmt);
+    push_field("response_format", profile.response_format_or_default());
 
     body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
     body.extend_from_slice(
@@ -91,8 +90,7 @@ pub fn transcribe_bytes(
         .into_string()
         .context("failed to read transcription response body")?;
 
-    let fmt = profile.response_format.as_deref().unwrap_or("json");
-    if fmt == "text" {
+    if profile.response_format_or_default() == "text" {
         return Ok(raw.trim().to_string());
     }
 

@@ -6,6 +6,38 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::DEFAULT_SAMPLE_RATE;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicBackend {
+    PwRecord,
+    Arecord,
+}
+
+impl MicBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PwRecord => "pw-record",
+            Self::Arecord => "arecord",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardBackend {
+    WlCopy,
+    Xclip,
+    Xsel,
+}
+
+impl ClipboardBackend {
+    fn command(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Self::WlCopy => ("wl-copy", &[]),
+            Self::Xclip => ("xclip", &["-selection", "clipboard"]),
+            Self::Xsel => ("xsel", &["--clipboard", "--input"]),
+        }
+    }
+}
+
 /// Check whether an executable is available on PATH.
 pub fn which(bin: &str) -> bool {
     Command::new("which")
@@ -17,27 +49,27 @@ pub fn which(bin: &str) -> bool {
 }
 
 /// Detect the microphone capture backend to use.
-pub fn detect_mic_backend(preferred: &str) -> Result<&'static str> {
+pub fn detect_mic_backend(preferred: &str) -> Result<MicBackend> {
     match preferred {
         "pw-record" => {
             if which("pw-record") {
-                Ok("pw-record")
+                Ok(MicBackend::PwRecord)
             } else {
                 bail!("configured audio backend 'pw-record' not found on PATH")
             }
         }
         "arecord" => {
             if which("arecord") {
-                Ok("arecord")
+                Ok(MicBackend::Arecord)
             } else {
                 bail!("configured audio backend 'arecord' not found on PATH")
             }
         }
         _ => {
             if which("pw-record") {
-                Ok("pw-record")
+                Ok(MicBackend::PwRecord)
             } else if which("arecord") {
-                Ok("arecord")
+                Ok(MicBackend::Arecord)
             } else {
                 bail!("neither 'pw-record' nor 'arecord' is installed")
             }
@@ -46,10 +78,10 @@ pub fn detect_mic_backend(preferred: &str) -> Result<&'static str> {
 }
 
 /// Spawn a microphone recording process outputting raw f32le mono PCM at `sample_rate`.
-pub fn start_mic(preferred: &str, sample_rate: u32) -> Result<(Child, &'static str)> {
+pub fn start_mic(preferred: &str, sample_rate: u32) -> Result<(Child, MicBackend)> {
     let backend = detect_mic_backend(preferred)?;
     let child = match backend {
-        "pw-record" => Command::new("pw-record")
+        MicBackend::PwRecord => Command::new("pw-record")
             .args([
                 "--raw",
                 "--rate",
@@ -64,7 +96,7 @@ pub fn start_mic(preferred: &str, sample_rate: u32) -> Result<(Child, &'static s
             .stderr(Stdio::piped())
             .spawn()
             .context("failed to spawn pw-record")?,
-        "arecord" => Command::new("arecord")
+        MicBackend::Arecord => Command::new("arecord")
             .args([
                 "-q",
                 "-f",
@@ -81,7 +113,6 @@ pub fn start_mic(preferred: &str, sample_rate: u32) -> Result<(Child, &'static s
             .stderr(Stdio::piped())
             .spawn()
             .context("failed to spawn arecord")?,
-        _ => unreachable!(),
     };
     Ok((child, backend))
 }
@@ -95,18 +126,19 @@ pub fn copy_to_clipboard(text: &str, preferred: &str) -> Result<String> {
         return Ok("Clipboard disabled".to_string());
     }
 
-    let candidates: Vec<(&str, &[&str])> = match preferred {
-        "wl-copy" => vec![("wl-copy", &[])],
-        "xclip" => vec![("xclip", &["-selection", "clipboard"])],
-        "xsel" => vec![("xsel", &["--clipboard", "--input"])],
-        _ => vec![
-            ("wl-copy", &[]),
-            ("xclip", &["-selection", "clipboard"]),
-            ("xsel", &["--clipboard", "--input"]),
+    let candidates: &[ClipboardBackend] = match preferred {
+        "wl-copy" => &[ClipboardBackend::WlCopy],
+        "xclip" => &[ClipboardBackend::Xclip],
+        "xsel" => &[ClipboardBackend::Xsel],
+        _ => &[
+            ClipboardBackend::WlCopy,
+            ClipboardBackend::Xclip,
+            ClipboardBackend::Xsel,
         ],
     };
 
-    for (bin, args) in candidates {
+    for backend in candidates {
+        let (bin, args) = backend.command();
         if !which(bin) {
             continue;
         }
@@ -142,8 +174,8 @@ pub fn pcm_rms(samples: &[f32]) -> f32 {
 
 /// Convert raw little-endian float32 PCM bytes into `Vec<f32>`.
 pub fn bytes_to_f32le(bytes: &[u8]) -> Vec<f32> {
-    let chunks = bytes.chunks_exact(4);
-    chunks
+    bytes
+        .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }
@@ -159,7 +191,7 @@ pub fn encode_wav_i16(samples: &[f32], sample_rate: u32) -> Vec<u8> {
     buf.extend_from_slice(&riff_len.to_le_bytes());
     buf.extend_from_slice(b"WAVE");
     buf.extend_from_slice(b"fmt ");
-    buf.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    buf.extend_from_slice(&16u32.to_le_bytes());
     buf.extend_from_slice(&1u16.to_le_bytes()); // PCM format
     buf.extend_from_slice(&1u16.to_le_bytes()); // mono
     buf.extend_from_slice(&sample_rate.to_le_bytes());
@@ -215,7 +247,6 @@ pub fn try_decode_wav_16k_mono(bytes: &[u8]) -> Option<Vec<f32>> {
             }
             _ => {}
         }
-        // Chunks are padded to even sizes.
         offset = end + (size % 2);
     }
 
@@ -338,6 +369,39 @@ mod tests {
         for (a, b) in input.iter().zip(decoded.iter()) {
             assert!((a - b).abs() < 0.001, "expected {a}, got {b}");
         }
+    }
+
+    #[test]
+    fn wav_decodes_float32_mono_16k() {
+        let samples = [0.0f32, 0.5, -0.5, 0.25];
+        let data_len = (samples.len() * 4) as u32;
+        let mut buf = Vec::with_capacity(44 + data_len as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_len).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+        buf.extend_from_slice(&DEFAULT_SAMPLE_RATE.to_le_bytes());
+        buf.extend_from_slice(&(DEFAULT_SAMPLE_RATE * 4).to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&32u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        for s in samples {
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        let decoded = try_decode_wav_16k_mono(&buf).expect("valid f32 wav");
+        assert_eq!(decoded, samples);
+    }
+
+    #[test]
+    fn wav_rejects_invalid_headers() {
+        assert!(try_decode_wav_16k_mono(b"not a wav file").is_none());
+        let mut wrong_rate = encode_wav_i16(&[0.0; 4], 44_100);
+        assert!(try_decode_wav_16k_mono(&wrong_rate).is_none());
+        wrong_rate.truncate(20);
+        assert!(try_decode_wav_16k_mono(&wrong_rate).is_none());
     }
 
     #[test]
