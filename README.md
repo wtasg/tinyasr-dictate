@@ -24,6 +24,17 @@ Or use the helper script (defaults to `--dry-run`; pass `--execute` to install):
 ./install.sh --execute
 ```
 
+## Scripts
+
+All scripts in [`scripts/`](scripts/) default to `--dry-run`; pass `--execute` to run them:
+
+```bash
+./scripts/build.sh --execute             # build release binary (--debug for debug)
+./scripts/run.sh --execute               # launch tinyasr-dictate (-- <args>)
+./scripts/stop.sh --execute              # stop running tinyasr-dictate (--force for SIGKILL)
+./scripts/test.sh --execute --clippy     # run cargo test (and optional clippy)
+```
+
 ## Setup & First Run
 
 Download the default `en-ru-uk` TinyASR model pack (plus Silero VAD, `tinypar`, and `tinylid`) and initialize `~/.config/tinyasr-dictate/config.toml`:
